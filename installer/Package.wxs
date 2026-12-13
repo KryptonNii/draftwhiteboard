@@ -1,0 +1,46 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <!-- Per-machine install into Program Files with a Start menu shortcut.
+       The app is published self-contained, so no .NET runtime is required on the target PC.
+       User notes live in %LOCALAPPDATA%\DraftWhiteboard and are never touched by install/uninstall. -->
+  <Package Name="DraftWhiteboard"
+           Manufacturer="Surround1ng"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="29EEA4E8-9E55-49D1-8BE8-A2A1EBA99D4F"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <SummaryInformation Description="DraftWhiteboard - handwriting scratch paper for pen and touch" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of DraftWhiteboard is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon.exe" SourceFile="..\src\DraftWhiteboard\Assets\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="DraftWhiteboard" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="DraftWhiteboard" Level="1">
+      <Component Id="MainExecutable" Directory="INSTALLFOLDER">
+        <File Id="DraftWhiteboardExe" Source="$(var.AppPublishDir)\DraftWhiteboard.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="ProgramMenuFolder"
+                    Name="DraftWhiteboard"
+                    Description="Handwriting scratch paper for pen and touch"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="AppIcon.exe"
+                    Advertise="yes" />
+        </File>
+      </Component>
+
+      <!-- Everything else from the publish folder (runtime, WPF, native libraries). -->
+      <Files Directory="INSTALLFOLDER" Include="$(var.AppPublishDir)\**">
+        <Exclude Files="$(var.AppPublishDir)\DraftWhiteboard.exe" />
+        <Exclude Files="$(var.AppPublishDir)\**\*.pdb" />
+      </Files>
+    </Feature>
+
+  </Package>
+</Wix>

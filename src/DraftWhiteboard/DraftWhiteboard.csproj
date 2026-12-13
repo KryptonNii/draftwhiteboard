@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>DraftWhiteboard</RootNamespace>
+    <AssemblyName>DraftWhiteboard</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <Version>1.0.0</Version>
+    <Product>DraftWhiteboard</Product>
+    <AssemblyTitle>DraftWhiteboard</AssemblyTitle>
+    <Description>Minimal, fast handwriting scratch paper for Windows pen and touch devices.</Description>
+    <Copyright>Copyright (c) 2026 Surround1ng. MIT License.</Copyright>
+
+    <!-- 书写手感相关：后台并发 GC + 分层 PGO，减少书写中的卡顿 -->
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+    <TieredPGO>true</TieredPGO>
+  </PropertyGroup>
+
+</Project>
