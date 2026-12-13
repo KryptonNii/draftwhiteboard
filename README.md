@@ -1,106 +1,103 @@
 # DraftWhiteboard
 
-一张纯白、无限大的草稿纸。为带触控屏和手写笔（MPP / Windows Ink，例如 ASUS Pen）的 Windows 笔记本设计：打开就写，没有登录、云同步、贴纸、文本框这些东西。
+A plain white, infinite sheet of scratch paper for Windows laptops with a touchscreen and an active pen (MPP / Windows Ink, such as the ASUS Pen). Open it and write. There is no sign-in, cloud sync, stickers, or text boxes.
 
-*A minimal, fast handwriting scratch paper for Windows pen-and-touch laptops. Pure white infinite canvas, pressure-sensitive ink, strict pen/finger separation, local auto-save. C# + WPF, MIT licensed.*
+Built with C# and WPF. MIT licensed.
 
-## 功能
+## Features
 
-- **压感书写**：笔宽随压力变化，有起笔收笔的笔锋；落笔时的墨迹在独立的实时线程上绘制，不等 UI 线程。
-- **手笔分离**：只有笔能写字；单指平移，双指捏合无级缩放；笔靠近屏幕时自动屏蔽手掌和手指。
-- **无限画布**：纯白背景，上下左右都没有边界；只渲染视口附近的内容，写了几万笔照样滑动。
-- **笔上的两个侧键**：前侧键（橡皮键）按住是整笔擦除，松开就恢复书写；后侧键（笔身键）按住画套索，圈住的笔迹可以拖动。
-- **多页、多文件**：右下角翻页和新建页；左上角新建、切换、删除文件。每页的缩放和位置单独记忆。
-- **工具栏**：6 种预设颜色 + 自定义取色、3 档笔粗、橡皮、套索、撤销/重做。书写时工具栏自动变淡。
-- **本地自动保存**：笔迹以 `.isf` 格式静默保存，下次打开恢复所有文件和页面。
+- **Pressure-sensitive ink.** Stroke width follows pen pressure, with natural tapering at the start and end of each stroke. Ink under the pen tip is drawn on a dedicated real-time thread, so it does not wait for the UI thread.
+- **Pen and finger are kept separate.** Only the pen writes. One finger pans, two fingers pinch to zoom. Palm and finger touches are ignored while the pen is near the screen.
+- **Infinite canvas.** Pure white, with no edges in any direction. Only content near the viewport is rendered, so a page with tens of thousands of strokes still scrolls.
+- **Both pen side buttons are used.** Hold the front button (eraser) to erase whole strokes; release it and you are writing again. Hold the rear button (barrel) to draw a lasso, then drag the selected ink to move it.
+- **Pages and files.** Flip between pages and add new ones in the bottom-right corner. Create, switch, and delete files in the top-left corner. Each page remembers its own zoom and position.
+- **A small floating toolbar.** Six preset colors plus a custom color picker, three pen sizes, eraser, lasso, undo and redo. The toolbar fades while you write.
+- **Local auto-save.** Ink is saved silently in `.isf` format, and every file and page is restored the next time you open the app.
 
-## 安装
+## Install
 
-到 [Releases](../../releases) 下载：
+Download `DraftWhiteboard-x.y.z-win-x64.msi` from [Releases](../../releases) and run it. It installs to `Program Files\DraftWhiteboard` and adds a Start menu shortcut. Administrator rights are required.
 
-- `DraftWhiteboard-x.y.z-win-x64.msi`：安装包。安装到 `Program Files\DraftWhiteboard`，在开始菜单添加快捷方式；需要管理员权限。
-- `DraftWhiteboard-x.y.z-win-x64-portable.exe`：免安装单文件版，双击即用。
+The .NET runtime is bundled, so nothing else needs to be installed. Requires 64-bit Windows 10 or 11.
 
-两者都自带 .NET 运行时，目标电脑不需要另外安装任何东西。需要 64 位 Windows 10 / 11。
+The installer is not code-signed, so Windows SmartScreen may warn about an unknown publisher.
 
-安装包没有数字签名，Windows SmartScreen 可能会提示"未知发布者"。
+## Controls
 
-## 操作
-
-| 输入 | 作用 |
+| Input | Action |
 | --- | --- |
-| 笔尖 | 书写 |
-| 笔的前侧键（按住）/ 笔尾橡皮 | 整笔擦除 |
-| 笔的后侧键（按住） | 套索选择；落在选区上拖动即可移动 |
-| 单指 | 平移（带惯性） |
-| 双指 | 缩放 |
-| 鼠标左键 / 右键 / 中键 | 书写 / 擦除 / 平移 |
-| 滚轮，`Shift`+滚轮，`Ctrl`+滚轮 | 上下滚动，左右滚动，缩放 |
+| Pen tip | Write |
+| Front pen button (hold) or tail eraser | Erase whole strokes |
+| Rear pen button (hold) | Lasso select; drag inside the selection to move it |
+| One finger | Pan, with inertia |
+| Two fingers | Zoom |
+| Mouse left / right / middle button | Write / erase / pan |
+| Wheel, `Shift`+wheel, `Ctrl`+wheel | Scroll vertically, scroll horizontally, zoom |
 
-| 快捷键 | 作用 |
+| Shortcut | Action |
 | --- | --- |
-| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
-| `Ctrl +` / `Ctrl -` / `Ctrl+0` | 放大 / 缩小 / 回到 100% |
-| `PageUp` / `PageDown` | 上一页 / 下一页 |
-| `Delete` / `Esc` | 删除选中的笔迹 / 取消选择 |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `Ctrl +` / `Ctrl -` / `Ctrl+0` | Zoom in / zoom out / reset to 100% |
+| `PageUp` / `PageDown` | Previous page / next page |
+| `Delete` / `Esc` | Delete the selected ink / clear the selection |
 
-侧键按 MPP 笔的标准上报方式识别：橡皮键让系统把笔报告为"橡皮端"，笔身键是系统里的"笔右键"。如果你的笔两个键的作用反了，欢迎提 issue。
+The side buttons are recognized the way MPP pens normally report them: the eraser button makes Windows report the pen as inverted, and the barrel button is the pen's right-click button. If the two buttons are swapped on your pen, please open an issue.
 
-## 数据位置
+## Where your notes are stored
 
-笔记保存在 `%LOCALAPPDATA%\DraftWhiteboard`：
+Notes are saved in `%LOCALAPPDATA%\DraftWhiteboard`:
 
 ```
-library.json                 文件列表、当前文件、笔的颜色和粗细
-files\<id>\notebook.json     页面列表和每页的视口
-files\<id>\page-<id>.isf     每页的笔迹（Ink Serialized Format）
+library.json                 file list, current file, pen color and size
+files\<id>\notebook.json     page list and the viewport of each page
+files\<id>\page-<id>.isf     ink of each page (Ink Serialized Format)
 ```
 
-卸载不会删除笔记。设置环境变量 `WHITEBOARD_DATA` 可以把数据放到别的目录。
+Uninstalling does not delete your notes. Set the `WHITEBOARD_DATA` environment variable to store them in a different folder.
 
-## 从源码构建
+## Build from source
 
-需要 [.NET 10 SDK](https://dotnet.microsoft.com/download)。
+Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download).
 
 ```powershell
 dotnet run -c Release --project src\DraftWhiteboard\DraftWhiteboard.csproj
 ```
 
-或者双击 `run.cmd`。
+Or double-click `run.cmd`.
 
-生成安装包和免安装版（输出到 `artifacts\`，WiX 工具集会通过 NuGet 自动获取）：
+To build the MSI installer and a portable single-file exe into `artifacts\` (the WiX toolset is restored from NuGet automatically):
 
 ```powershell
 .\build.ps1 -Version 1.0.0
 ```
 
-## 实现概要
+## How it works
 
 ```
 src\DraftWhiteboard\
-  Ink\InkSurface.cs          画布控件：输入分流、视口、擦除、套索、撤销
-  Ink\WetInkRenderer.cs      实时墨迹（DynamicRenderer，运行在笔线程上）
-  Ink\StrokeTessellator.cs   中点二次贝塞尔拟合 + 压感轮廓
-  Ink\TileRasterizer.cs      后台图块光栅器（解析抗锯齿，纯 CPU）
-  Ink\InkPage.cs             页面、稀疏多级网格索引、撤销栈
-  Storage\                   多文件库与 .isf 自动保存
-  MainWindow.xaml(.cs)       工具栏、分页器、文件列表
-installer\                   WiX 安装包工程
+  Ink\InkSurface.cs          canvas control: input routing, viewport, erasing, lasso, undo
+  Ink\WetInkRenderer.cs      real-time ink (DynamicRenderer, runs on the pen thread)
+  Ink\StrokeTessellator.cs   midpoint quadratic Bezier fitting and pressure outline
+  Ink\TileRasterizer.cs      background tile rasterizer (analytic anti-aliasing, CPU only)
+  Ink\InkPage.cs             page, sparse multi-level grid index, undo stack
+  Storage\                   multi-file library and .isf auto-save
+  MainWindow.xaml(.cs)       toolbar, pager, file list
+installer\                   WiX installer project
 ```
 
-- **输入分流**：`StylusPlugIn` 在实时笔线程上按数字化仪类型判断，只有笔的数据包出墨；触摸走 WPF Manipulation；笔悬停、书写或刚离开 250 ms 内的触点，以及大面积触点，一律丢弃。
-- **无限画布**：没有画布尺寸。笔画放在以网格坐标为键的稀疏多级网格里（第 L 级格子边长 512·2^L），写到哪里才出现图块。
-- **渲染**：视口附近的图块在线程池上被光栅化成位图，滑动时只是平移贴图；刚写下的笔画先以矢量叠在位图上，稍后在后台合并进去。放大超过约 2.5 倍设备像素比时改用矢量渲染。
-- **保存**：UI 线程只做快照，序列化和写盘在后台线程，先写临时文件再原子替换。
+- **Input routing.** A `StylusPlugIn` on the real-time pen thread checks the digitizer type, and only pen packets produce ink. Touch goes through WPF manipulation events. Touches are dropped while the pen is hovering, writing, or within 250 ms of leaving, and so are large contact areas.
+- **Infinite canvas.** The canvas has no size. Strokes live in a sparse multi-level grid keyed by cell coordinates (cells at level L are 512·2^L wide), and a tile only exists where something has been written.
+- **Rendering.** Tiles near the viewport are rasterized to bitmaps on the thread pool, so panning only moves textures. A freshly written stroke is first drawn as a vector overlay on its tile and merged into the bitmap in the background shortly after. Above roughly 2.5 device pixels per unit, tiles fall back to vector rendering.
+- **Saving.** The UI thread only takes a snapshot. Serialization and disk writes happen on a background thread, using a temporary file followed by an atomic replace.
 
-开发用开关：`--stress N` 生成 N 条随机笔画，`--stress N --bench` 跑一次自动滑动基准并把结果写到数据目录的 `bench.txt`。
+Developer switches: `--stress N` generates N random strokes, and `--stress N --bench` runs an automated panning benchmark and writes the result to `bench.txt` in the data folder.
 
-## 已知限制
+## Known limitations
 
-- 放得很大时笔迹很密的页面滑动会变慢。
-- 相邻图块之间的笔画叠放顺序是近似的。
-- 还不能删除单页、重命名文件；选区只能移动和删除，不能缩放或复制。
+- Panning a very dense page gets slower when zoomed far in.
+- Stacking order between strokes in neighboring tiles is approximate.
+- Single pages cannot be deleted and files cannot be renamed yet. A selection can be moved or deleted, but not scaled or copied.
 
-## 许可证
+## License
 
 [MIT](LICENSE)
