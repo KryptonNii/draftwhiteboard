@@ -2,7 +2,7 @@
 #   artifacts\installer\DraftWhiteboard-<version>-win-x64.msi            (installer, self-contained)
 #   artifacts\portable\DraftWhiteboard-<version>-win-x64-portable.exe    (single file, no install)
 # Requires the .NET 10 SDK. The WiX toolset is restored from NuGet automatically.
-param([string]$Version = "1.0.0")
+param([string]$Version = "1.2.0")
 
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot

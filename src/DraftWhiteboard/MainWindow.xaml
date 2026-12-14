@@ -190,6 +190,12 @@
         </Style>
 
         <Style x:Key="Capsule" TargetType="Border">
+            <!-- 平移底下的画布时复用工具栏和阴影，控件状态变化时 WPF 自动更新。 -->
+            <Setter Property="CacheMode">
+                <Setter.Value>
+                    <BitmapCache SnapsToDevicePixels="True"/>
+                </Setter.Value>
+            </Setter>
             <Setter Property="Background" Value="#EBFFFFFF"/>
             <Setter Property="BorderBrush" Value="#16000000"/>
             <Setter Property="BorderThickness" Value="1"/>
@@ -232,17 +238,51 @@
                 <ToggleButton x:Name="EraserButton" Style="{StaticResource IconToggle}" Content="&#xE75C;"
                               ToolTip="橡皮擦（整笔擦除）" Checked="Eraser_Changed" Unchecked="Eraser_Changed"/>
                 <ToggleButton x:Name="LassoButton" Style="{StaticResource IconToggle}"
-                              ToolTip="套索选择：圈住笔迹后拖动（笔的后侧键）" Checked="Lasso_Changed" Unchecked="Lasso_Changed">
+                              ToolTip="套索选择（笔的后侧键）&#x0a;圈选笔迹，轻点图片可调整大小和位置" Checked="Lasso_Changed" Unchecked="Lasso_Changed">
                     <Path Width="18" Height="18" Stretch="None" StrokeThickness="1.4" StrokeDashArray="2.2 1.6"
                           StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                           Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
                           Data="M 9,2.5 C 13.5,2.5 16.5,4.8 16.5,7.8 C 16.5,10.8 13.5,13 9,13 C 4.5,13 1.5,10.8 1.5,7.8 C 1.5,4.8 4.5,2.5 9,2.5 M 6,12.6 C 6.6,14.2 5.6,15.8 4,16.4"/>
                 </ToggleButton>
+                <Button x:Name="PasteButton" Style="{StaticResource IconButton}" Click="Paste_Click"
+                        AutomationProperties.Name="粘贴图片" ToolTip="粘贴图片 (Ctrl+V)&#x0a;支持截图、复制的图片和图片文件">
+                    <Grid Width="19" Height="19">
+                        <Path Stroke="{StaticResource Glyph}" StrokeThickness="1.4" StrokeLineJoin="Round"
+                              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              Data="M 6,3 H 4 Q 2.5,3 2.5,4.5 V 15.5 Q 2.5,17 4,17 H 15 Q 16.5,17 16.5,15.5 V 4.5 Q 16.5,3 15,3 H 13
+                                    M 6.5,1.5 H 12.5 V 5 H 6.5 Z M 3,14 L 6.5,10.5 L 9,13 L 12.5,9.5 L 16,13"/>
+                        <Ellipse Width="2.5" Height="2.5" Fill="{StaticResource Glyph}" Margin="6,7,0,0"
+                                 HorizontalAlignment="Left" VerticalAlignment="Top"/>
+                    </Grid>
+                </Button>
                 <Button x:Name="UndoButton" Style="{StaticResource IconButton}" Content="&#xE7A7;"
                         ToolTip="撤销 (Ctrl+Z)" Click="Undo_Click"/>
                 <Button x:Name="RedoButton" Style="{StaticResource IconButton}" Content="&#xE7A6;"
                         ToolTip="重做 (Ctrl+Y)" Click="Redo_Click"/>
             </StackPanel>
+        </Border>
+
+        <!-- 图片被选中时才显示，手写或浏览页面时不占用画布。 -->
+        <Border x:Name="ImageBar" Style="{StaticResource Capsule}" Visibility="Collapsed"
+                HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,16" Padding="12,3,6,3">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock Text="拖动移位，拖角缩放" VerticalAlignment="Center"
+                           FontSize="12" Foreground="#FF555555" Margin="3,0,8,0"/>
+                <Button Style="{StaticResource IconButton}" Content="&#xE738;" ToolTip="缩小图片"
+                        Click="ShrinkImage_Click" AutomationProperties.Name="缩小图片"/>
+                <Button Style="{StaticResource IconButton}" Content="&#xE710;" ToolTip="放大图片"
+                        Click="EnlargeImage_Click" AutomationProperties.Name="放大图片"/>
+                <Rectangle Width="1" Height="18" Fill="#22000000" Margin="6,0"/>
+                <Button Style="{StaticResource IconButton}" Content="&#xE74D;" ToolTip="删除图片 (Delete)"
+                        Click="DeleteImage_Click" AutomationProperties.Name="删除图片"/>
+                <Button Style="{StaticResource RowButton}" Content="完成" Foreground="#FF2563EB" FontWeight="SemiBold"
+                        ToolTip="回到书写 (Esc)&#x0a;用鼠标、手指或套索轻点图片可再次选中" Click="FinishImage_Click"/>
+            </StackPanel>
+        </Border>
+
+        <Border x:Name="Notice" Visibility="Collapsed" IsHitTestVisible="False" Background="#EA262626"
+                HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,72" Padding="16,9" CornerRadius="16">
+            <TextBlock x:Name="NoticeText" Foreground="White" FontSize="13"/>
         </Border>
 
         <!-- 右下角悬浮页码切换器 -->

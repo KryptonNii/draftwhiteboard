@@ -23,6 +23,7 @@ public sealed class NoteFile
 ///   library.json                 文件清单 + 当前文件 + 笔的颜色/粗细
 ///   files\{id}\notebook.json     该文件的页面顺序、每页视口
 ///   files\{id}\page-{id}.isf     每页的墨迹
+///   files\{id}\page-{id}.images  每页的图片与布局
 /// 每个文件是一个独立文件夹，删除文件 = 删除它的文件夹。
 /// </summary>
 public sealed class Library
@@ -85,7 +86,7 @@ public sealed class Library
         {
             string id = Path.GetFileName(dir);
             if (Files.Any(x => x.Id == id)) continue;
-            if (Directory.GetFiles(dir, "page-*.isf").Length == 0) continue;
+            if (!NotebookStore.SavedPages(dir).Any()) continue;
             DateTime created = Directory.GetCreationTime(dir);
             Files.Add(new NoteFile { Id = id, Name = "恢复的笔记 " + created.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture), Created = created });
         }
@@ -165,7 +166,7 @@ public sealed class Library
         {
             string dir = DirectoryOf(file);
             DateTime latest = file.Created;
-            foreach (string f in Directory.GetFiles(dir))
+            foreach (string f in Directory.EnumerateFileSystemEntries(dir))
             {
                 DateTime t = File.GetLastWriteTime(f);
                 if (t > latest) latest = t;

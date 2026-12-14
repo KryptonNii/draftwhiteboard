@@ -10,6 +10,7 @@ using System.Windows;
 using System.Windows.Ink;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using DraftWhiteboard.Ink;
 
@@ -19,6 +20,7 @@ namespace DraftWhiteboard.Storage;
 /// 单个笔记文件的本地自动保存（一个文件 = 一个文件夹）。
 ///   notebook.json   —— 页面顺序、当前页、每页的视口位置/缩放
 ///   page-{id}.isf   —— 每页一份标准 ISF 墨迹流（Windows Ink 原生格式，带压感）
+///   page-{id}.images/ —— 图片原图与独立的 layout.json
 ///
 /// 写盘全部在后台线程进行：UI 线程只负责在停笔约 1.5 秒后拍一个"笔画引用数组"快照
 /// （笔画对象不可变），序列化、压缩、落盘都不占用书写线程。
@@ -54,8 +56,15 @@ public sealed class NotebookStore
     {
         _dir = directory;
         _timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(1500) };
-        _timer.Tick += (_, _) => SaveNow();
+        // 上一轮尚未写完时合并后续修改，避免慢磁盘导致整页快照在内存里排长队。
+        _timer.Tick += (_, _) =>
+        {
+            if (_chain.IsCompleted && !Editing) SaveNow();
+        };
     }
+
+    // 拖动选区时笔画暂时离开页面，不能把这一中间状态保存到磁盘。
+    public bool Editing { get; set; }
 
     /// <summary>数据根目录：默认 %LOCALAPPDATA%\DraftWhiteboard，可用环境变量 WHITEBOARD_DATA 覆盖。</summary>
     public static string ResolveDirectory()
@@ -74,6 +83,13 @@ public sealed class NotebookStore
 
     private string MetaPath => Path.Combine(_dir, "notebook.json");
     private string PagePath(string id) => Path.Combine(_dir, "page-" + id + ".isf");
+    private string ImageDirectory(string id) => Path.Combine(_dir, "page-" + id + ".images");
+
+    internal static IEnumerable<string> SavedPages(string directory) =>
+        System.IO.Directory.EnumerateFileSystemEntries(directory, "page-*")
+            .Where(path => (path.EndsWith(".isf", StringComparison.OrdinalIgnoreCase) && File.Exists(path)) ||
+                           (path.EndsWith(".images", StringComparison.OrdinalIgnoreCase) &&
+                            File.Exists(Path.Combine(path, "layout.json"))));
 
     // ---------------------------------------------------------------- 载入
 
@@ -94,10 +110,10 @@ public sealed class NotebookStore
 
         if (meta == null || meta.Pages.Count == 0)
         {
-            // 索引丢失但墨迹文件还在：按创建时间把页面找回来。
+            // 索引丢失时也要找回只有图片的页面。
             meta ??= new Meta();
             meta.Pages.Clear();
-            foreach (string file in System.IO.Directory.GetFiles(_dir, "page-*.isf").OrderBy(File.GetCreationTimeUtc))
+            foreach (string file in SavedPages(_dir).OrderBy(File.GetCreationTimeUtc))
             {
                 string name = Path.GetFileNameWithoutExtension(file);
                 meta.Pages.Add(new PageMeta { Id = name.Substring("page-".Length) });
@@ -106,16 +122,14 @@ public sealed class NotebookStore
 
         foreach (PageMeta pm in meta.Pages)
         {
-            if (string.IsNullOrWhiteSpace(pm.Id) || Pages.Any(p => p.Id == pm.Id)) continue;
+            if (string.IsNullOrWhiteSpace(pm.Id) || pm.Id.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                Pages.Any(p => p.Id == pm.Id)) continue;
             var page = new InkPage(pm.Id)
             {
                 ViewX = Finite(pm.X),
                 ViewY = Finite(pm.Y),
                 Zoom = Math.Clamp(Finite(pm.Zoom, 1.0), InkSurface.MinZoom, InkSurface.MaxZoom)
             };
-            // 所有页面的 ISF 在后台并行解码；翻到某页时若还没解完就等它一下。
-            string path = PagePath(pm.Id);
-            page.LoadTask = Task.Run(() => ReadIsf(path));
             Pages.Add(page);
         }
 
@@ -126,16 +140,29 @@ public sealed class NotebookStore
         }
 
         CurrentIndex = Math.Clamp(meta.Current, 0, Pages.Count - 1);
+        StartLoading(Pages[CurrentIndex]);
+    }
+
+    private void StartLoading(InkPage page)
+    {
+        if (page.Loaded || page.LoadTask != null) return;
+        string path = PagePath(page.Id);
+        string images = ImageDirectory(page.Id);
+        page.LoadTask = Task.Run(() => (ReadIsf(path), ReadImages(images)));
     }
 
     /// <summary>确保该页的笔迹已进入内存索引（UI 线程调用）。</summary>
     public void EnsureLoaded(InkPage page)
     {
+        // 只预读相邻页，不让大笔记本的所有页面同时解码并长驻内存。
+        StartLoading(page);
+        int index = Pages.IndexOf(page);
+        if (index > 0) StartLoading(Pages[index - 1]);
+        if (index >= 0 && index + 1 < Pages.Count) StartLoading(Pages[index + 1]);
         if (page.Loaded) return;
-        InkStroke[] strokes = page.LoadTask != null
-            ? page.LoadTask.GetAwaiter().GetResult()
-            : Array.Empty<InkStroke>();
+        var (strokes, images) = page.LoadTask!.GetAwaiter().GetResult();
         page.LoadTask = null;
+        page.Images.AddRange(images);
         foreach (InkStroke s in strokes)
         {
             s.Z = page.NextZ++;
@@ -178,11 +205,23 @@ public sealed class NotebookStore
 
         foreach (InkPage page in Pages)
         {
-            if (!page.Dirty || !page.Loaded) continue;
-            page.Dirty = false;
-            InkStroke[] snapshot = page.Snapshot();
-            string path = PagePath(page.Id);
-            Enqueue(() => WriteIsf(path, snapshot));
+            if (!page.Loaded) continue;
+            if (page.Dirty)
+            {
+                page.Dirty = false;
+                InkStroke[] snapshot = page.Snapshot(sort: false);
+                string path = PagePath(page.Id);
+                Enqueue(() => WriteIsf(path, snapshot));
+            }
+            if (page.ImagesDirty)
+            {
+                page.ImagesDirty = false;
+                PageImage[] images = page.Images.ToArray();
+                Guid[] removed = page.RemovedImages.ToArray();
+                page.RemovedImages.Clear();
+                string directory = ImageDirectory(page.Id);
+                Enqueue(() => WriteImages(directory, images, removed));
+            }
         }
 
         if (_metaDirty)
@@ -219,7 +258,7 @@ public sealed class NotebookStore
     {
         _timer.Stop();
         _metaDirty = false;
-        foreach (InkPage page in Pages) page.Dirty = false;
+        foreach (InkPage page in Pages) page.Dirty = page.ImagesDirty = false;
         try
         {
             _chain.Wait(TimeSpan.FromSeconds(30));
@@ -254,6 +293,69 @@ public sealed class NotebookStore
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 
+    // ---------------------------------------------------------------- 图片读写（任意线程）
+
+    private sealed record Placement(Guid Id, double X, double Y, double Width);
+
+    private static void WriteImages(string directory, PageImage[] images, Guid[] removed)
+    {
+        string layout = Path.Combine(directory, "layout.json");
+        var placements = new List<Placement>(images.Length);
+        foreach (PageImage image in images)
+        {
+            Rect r = image.Bounds;
+            placements.Add(new Placement(image.Id, r.X, r.Y, r.Width));
+            string path = Path.Combine(directory, $"{image.Id:N}.png");
+            if (File.Exists(path)) continue;
+            WriteAtomic(path, stream =>
+            {
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(image.Bitmap));
+                encoder.Save(stream);
+            });
+        }
+
+        // 原图先落盘，移动/缩放只替换布局。布局提交成功后才清理已删除的原图。
+        if (placements.Count > 0)
+            WriteAtomic(layout, stream => JsonSerializer.Serialize(stream, placements));
+        else if (File.Exists(layout))
+            File.Delete(layout);
+
+        // 只清理显式删除的图片，单张图片加载失败时保留其原始文件。
+        foreach (Guid id in removed)
+        {
+            string path = Path.Combine(directory, $"{id:N}.png");
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    private static PageImage[] ReadImages(string directory)
+    {
+        string layout = Path.Combine(directory, "layout.json");
+        if (!File.Exists(layout)) return Array.Empty<PageImage>();
+        var images = new List<PageImage>();
+        try
+        {
+            using FileStream stream = File.OpenRead(layout);
+            foreach (Placement p in JsonSerializer.Deserialize<Placement[]>(stream) ?? [])
+            {
+                if (p == null || !double.IsFinite(p.X) || !double.IsFinite(p.Y) ||
+                    !double.IsFinite(p.Width) || p.Width <= 0) continue;
+                string path = Path.Combine(directory, $"{p.Id:N}.png");
+                try
+                {
+                    using FileStream file = File.OpenRead(path);
+                    BitmapSource bitmap = ImageReader.Decode(file);
+                    var bounds = new Rect(p.X, p.Y, p.Width, p.Width * bitmap.PixelHeight / bitmap.PixelWidth);
+                    images.Add(new PageImage(p.Id, bitmap, bounds));
+                }
+                catch (Exception ex) { Log("cannot read " + path + ": " + ex.Message); }
+            }
+        }
+        catch (Exception ex) { Log("cannot read " + layout + ": " + ex.Message); }
+        return images.ToArray();
+    }
+
     // ---------------------------------------------------------------- ISF 读写（任意线程）
 
     private static void WriteIsf(string path, InkStroke[] strokes)
@@ -264,6 +366,7 @@ public sealed class NotebookStore
             return;
         }
 
+        InkPage.SortByZ(strokes);
         var attrCache = new Dictionary<(Color, double), DrawingAttributes>();
         var list = new List<Stroke>(strokes.Length);
         foreach (InkStroke s in strokes)

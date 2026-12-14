@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace DraftWhiteboard.Ink;
 
@@ -27,20 +28,18 @@ public sealed class TileNode
 
     // 仅当图块已实体化时非空（UI 线程）。
     internal ContainerVisual? Visual;
-    internal MatrixTransform? Transform;
 
     // 位图模式：Visual 的第一个子节点是位图层 Image，其后是 Overlay 条"刚写下、还没烘进位图"的矢量笔画。
     internal DrawingVisual? Image;
     internal double BitmapScale;     // 当前位图的倍率（设备像素/世界单位）；0 = 还没有位图
     internal int Overlay;
     internal bool Rastering;         // 有后台光栅化任务在跑
+    internal bool NeedsRefresh;      // 非追加编辑后需替换旧位图
     internal bool NoRaster;          // 光栅化失败过：这个图块以后只走矢量
     internal int Epoch;              // "非追加"编辑的次数，用来作废过期的后台结果
 
     // 矢量模式（放大到位图会过大时）：每条笔画一个 DrawingVisual。
     internal bool Vector;
-    internal bool Preparing;
-    internal bool Prepared;
 
     public TileNode(int level, long key, double originX, double originY)
     {
@@ -51,16 +50,29 @@ public sealed class TileNode
     }
 }
 
-/// <summary>一次可撤销的编辑：新增了哪些笔画、删除了哪些笔画。</summary>
+/// <summary>图片的位置和大小用世界坐标表示。移动、缩放和撤销都共享同一份冻结的原图。</summary>
+internal sealed record PageImage(Guid Id, BitmapSource Bitmap, Rect Bounds);
+
+/// <summary>一次可撤销的编辑：一批笔画，或图片层中一个位置的变化。</summary>
 public sealed class EditOp
 {
     public readonly InkStroke[] Added;
     public readonly InkStroke[] Removed;
+    internal readonly int ImageIndex = -1;
+    internal readonly PageImage? Before, After;
 
     public EditOp(InkStroke[] added, InkStroke[] removed)
     {
         Added = added;
         Removed = removed;
+    }
+
+    internal EditOp(int index, PageImage? before, PageImage? after)
+        : this(Array.Empty<InkStroke>(), Array.Empty<InkStroke>())
+    {
+        ImageIndex = index;
+        Before = before;
+        After = after;
     }
 }
 
@@ -88,14 +100,19 @@ public sealed class InkPage
     public int StrokeCount { get; private set; }
     public long NextZ = 1;
 
+    // 图片按从下到上的次序排列，独立保存，写字不触发图片写盘。
+    internal readonly List<PageImage> Images = new();
+    internal readonly HashSet<Guid> RemovedImages = new();
+    internal bool ImagesDirty;
+
     /// <summary>有尚未写盘的笔迹改动。</summary>
     public bool Dirty;
 
     /// <summary>笔迹是否已从磁盘载入到索引中。</summary>
     public bool Loaded;
 
-    /// <summary>后台读取 .isf 的任务（载入完成后置空）。</summary>
-    internal Task<InkStroke[]>? LoadTask;
+    /// <summary>后台读取笔迹和图片的任务（载入完成后置空）。</summary>
+    internal Task<(InkStroke[] Strokes, PageImage[] Images)>? LoadTask;
 
     private readonly Dictionary<long, TileNode>[] _levels;
     private readonly List<EditOp> _undo = new List<EditOp>();
@@ -138,7 +155,16 @@ public sealed class InkPage
 
         List<InkStroke> list = node.Strokes;
         index = list.Count;
-        while (index > 0 && list[index - 1].Z > s.Z) index--;
+        if (index > 0 && list[^1].Z > s.Z)
+        {
+            int lo = 0;
+            while (lo < index)
+            {
+                int mid = lo + (index - lo) / 2;
+                if (list[mid].Z <= s.Z) lo = mid + 1;
+                else index = mid;
+            }
+        }
         list.Insert(index, s);
 
         s.Owner = node;
@@ -157,6 +183,35 @@ public sealed class InkPage
         s.Owner = null;
         StrokeCount--;
 
+        // 删除内部笔画不影响包围盒。
+        Rect box = node.ContentBounds;
+        if (node.Strokes.Count > 0 && s.Bounds.Left > box.Left && s.Bounds.Right < box.Right
+            && s.Bounds.Top > box.Top && s.Bounds.Bottom < box.Bottom)
+        {
+            node.MaxZ = node.Strokes[^1].Z;
+            return;
+        }
+        UpdateBounds(node);
+    }
+
+    /// <summary>套索移动、大面积擦除时，每个受影响的图块只压缩列表、重算包围盒一次。</summary>
+    internal void RemoveMany(IReadOnlyList<InkStroke> strokes, HashSet<TileNode> affected)
+    {
+        foreach (InkStroke s in strokes)
+        {
+            if (s.Owner == null) continue;
+            affected.Add(s.Owner);
+            s.Owner = null;
+        }
+        foreach (TileNode node in affected)
+        {
+            StrokeCount -= node.Strokes.RemoveAll(static s => s.Owner == null);
+            UpdateBounds(node);
+        }
+    }
+
+    private void UpdateBounds(TileNode node)
+    {
         if (node.Strokes.Count == 0)
         {
             _levels[node.Level].Remove(node.Key);
@@ -166,14 +221,10 @@ public sealed class InkPage
         }
 
         Rect bounds = Rect.Empty;
-        long maxZ = 0;
         foreach (InkStroke other in node.Strokes)
-        {
             bounds.Union(other.Bounds);
-            if (other.Z > maxZ) maxZ = other.Z;
-        }
         node.ContentBounds = bounds;
-        node.MaxZ = maxZ;
+        node.MaxZ = node.Strokes[^1].Z;
     }
 
     /// <summary>找出内容与给定世界矩形相交的所有图块（追加到 result）。</summary>
@@ -220,8 +271,8 @@ public sealed class InkPage
         }
     }
 
-    /// <summary>按绘制顺序导出全部笔画（用于保存）。返回的数组可交给后台线程。</summary>
-    public InkStroke[] Snapshot()
+    /// <summary>复制笔画引用，可把排序留给后台保存线程。</summary>
+    public InkStroke[] Snapshot(bool sort = true)
     {
         var all = new InkStroke[StrokeCount];
         int i = 0;
@@ -232,9 +283,12 @@ public sealed class InkPage
                 foreach (InkStroke s in node.Strokes) all[i++] = s;
             }
         }
-        Array.Sort(all, static (a, b) => a.Z.CompareTo(b.Z));
+        if (sort) SortByZ(all);
         return all;
     }
+
+    internal static void SortByZ(InkStroke[] strokes) =>
+        Array.Sort(strokes, static (a, b) => a.Z.CompareTo(b.Z));
 
     public void PushEdit(EditOp op)
     {

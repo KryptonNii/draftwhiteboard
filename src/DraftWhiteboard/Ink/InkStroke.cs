@@ -33,12 +33,6 @@ public sealed class InkStroke
     internal TileNode? Owner;
     internal DrawingVisual? Visual;
 
-    /// <summary>
-    /// 图块局部坐标下的轮廓几何（已冻结）。可能由后台线程预先算好，
-    /// 图块被剔除时清空以回收内存。
-    /// </summary>
-    internal volatile Geometry? Geometry;
-
     public InkStroke(Point[] points, float[] pressures, Color color, double size)
     {
         if (points.Length == 0) throw new ArgumentException("stroke needs at least one point", nameof(points));

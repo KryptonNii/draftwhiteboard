@@ -48,7 +48,9 @@ public sealed class TileRasterizer : IPolygonSink
     public static TileRasterizer Current => t_current ??= new TileRasterizer();
 
     private readonly StrokeTessellator _tess = new StrokeTessellator(0.08);   // 容差单位：像素
-    private float[] _acc = new float[16384];
+    // 常见的小笔画复用固定缓冲；大图形临时租用，避免每个线程常驻几十 MB 的峰值内存。
+    private readonly float[] _small = new float[16384];
+    private float[] _acc = Array.Empty<float>();
     private int _stride, _rows;       // 当前笔画窗口（累加缓冲的行宽含 2 个保护列）
     private double _offX, _offY;      // 窗口左上角在位图里的像素坐标
 
@@ -73,6 +75,7 @@ public sealed class TileRasterizer : IPolygonSink
         double originX = px0 / scale, originY = py0 / scale;
 
         byte[] pixels = ArrayPool<byte>.Shared.Rent(bytes);
+        _acc = _small;
         try
         {
             Array.Clear(pixels, 0, bytes);
@@ -98,7 +101,12 @@ public sealed class TileRasterizer : IPolygonSink
                 _offX = x0;
                 _offY = y0;
                 int need = _stride * wh;
-                if (_acc.Length < need) _acc = new float[Math.Max(need, _acc.Length * 2)];
+                if (_acc.Length < need)
+                {
+                    float[] larger = ArrayPool<float>.Shared.Rent(need);
+                    if (_acc != _small) ArrayPool<float>.Shared.Return(_acc);
+                    _acc = larger;
+                }
                 Array.Clear(_acc, 0, need);
 
                 _tess.Load(s.Points, s.Pressures, s.Size, originX, originY, scale);
@@ -113,6 +121,8 @@ public sealed class TileRasterizer : IPolygonSink
         }
         finally
         {
+            if (_acc != _small) ArrayPool<float>.Shared.Return(_acc);
+            _acc = _small;
             ArrayPool<byte>.Shared.Return(pixels);
         }
     }

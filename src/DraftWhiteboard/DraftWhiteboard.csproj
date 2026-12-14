@@ -13,7 +13,7 @@
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
 
-    <Version>1.0.0</Version>
+    <Version>1.2.0</Version>
     <Product>DraftWhiteboard</Product>
     <AssemblyTitle>DraftWhiteboard</AssemblyTitle>
     <Description>Minimal, fast handwriting scratch paper for Windows pen and touch devices.</Description>
@@ -24,5 +24,9 @@
     <ServerGarbageCollector>false</ServerGarbageCollector>
     <TieredPGO>true</TieredPGO>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="DraftWhiteboard.Tests" />
+  </ItemGroup>
 
 </Project>

@@ -24,20 +24,23 @@ public enum InkTool
 /// 湿墨迹由 <see cref="WetInkRenderer"/> 在实时线程上绘制，这里只负责在抬笔的同一帧
 /// 把最终笔画放进可视树。
 /// </summary>
-public sealed class InkSurface : FrameworkElement
+public sealed partial class InkSurface : FrameworkElement
 {
     public const double MinZoom = 0.1;
     public const double MaxZoom = 8.0;
 
     private const double PrefetchMargin = 320;       // 视口外预实体化的边距（DIP）
-    private const double KeepFactor = 2.5;           // 超出 PrefetchMargin×该系数才剔除（留滞回，来回滑不反复重建）
+    private const double KeepFactor = 1.8;           // 超出 PrefetchMargin×该系数才剔除
     private const double EraserRadius = 11;          // 橡皮半径（DIP）
-    private const double MaxRasterScale = 2.5;       // 放大超过此倍率（含 DPI）时不再用位图，直接矢量渲染
-    private const int MaxRasterPixels = 2800;        // 单个图块位图的边长上限（设备像素）
+    private const int MaxRasterPixels = 2040;        // 留出抗锯齿边距，避免缓冲池从 16 MiB 跳到 32 MiB
+    private const int SettleMs = 160;
+    private static readonly int RasterWorkers = Math.Clamp(Environment.ProcessorCount / 3, 1, 3);
     private const int MaxOverlay = 64;               // 一个图块上最多攒多少条"未烘焙"的矢量笔画
     private const double WorldLimit = 4.0e7;         // ISF 坐标范围内的安全边界
     private const double PalmSize = 80;              // 触点宽/高超过此值视为手掌（DIP）
-    private const int PenCooldownMs = 250;           // 笔离开后多久才重新接受触摸
+    private const int PenCooldownMs = 100;           // 笔离开后短暂屏蔽掌缘触点
+    private const int ShapeHoldMs = 2000;
+    private const double HoldRadius = 5;             // 按住笔尖时允许的微小抖动（DIP）
 
     private enum Mode
     {
@@ -47,11 +50,16 @@ public sealed class InkSurface : FrameworkElement
         Pan,
         Lasso,   // 正在画套索
         Move,    // 正在拖动选中的笔迹
+        Image,   // 移动图片或拖动缩放手柄
         Idle     // 笔还贴着屏幕，但这次接触已经不再做任何事（擦到一半松开了橡皮键）
     }
 
     // ---- 可视树 -----------------------------------------------------------
     private readonly ContainerVisual _dryRoot = new ContainerVisual();
+    private readonly MatrixTransform _viewTransform = new MatrixTransform();
+    private double _baseX, _baseY;   // 图块相对于附近的共同原点，整页共用一个平移/缩放矩阵
+    private Rect _covered = Rect.Empty;
+    private long _lastMotion;
     private readonly DrawingVisual _ring = new DrawingVisual();
     private readonly WetInkRenderer _wet = new WetInkRenderer();
 
@@ -64,7 +72,11 @@ public sealed class InkSurface : FrameworkElement
     private readonly Dictionary<Color, SolidColorBrush> _brushes = new Dictionary<Color, SolidColorBrush>();
     private readonly DispatcherTimer _motionTimer;
     private readonly DispatcherTimer _foldTimer;
-    private readonly List<TileNode> _dirty = new List<TileNode>();      // 位图需要立即重画的图块
+    private readonly HashSet<TileNode> _dirty = new();
+    private readonly HashSet<TileNode> _affected = new();
+    private readonly Queue<TileNode> _visibleJobs = new();
+    private readonly Queue<TileNode> _prefetchJobs = new();
+    private int _running;
     private double _rasterScale = 1.0;                                   // 当前出图倍率（设备像素/世界单位）
     private double _dpi = 1.0;
     private int _realizedStrokes;
@@ -93,6 +105,10 @@ public sealed class InkSurface : FrameworkElement
     private bool _hasTail;
     private Point _tail;
     private float _tailPressure;
+    private readonly DispatcherTimer _holdTimer;
+    private Point _holdAnchor;
+    private long _holdDeadline;
+    private int _holdCount;
     private List<InkStroke>? _erased;
     private Point _eraseLast;
     private Point _panLast;
@@ -112,14 +128,14 @@ public sealed class InkSurface : FrameworkElement
     private static readonly Brush s_selFill = MakeFrozenBrush(Color.FromArgb(0x12, 0x25, 0x63, 0xEB));
 
     // ---- 笔 / 触摸状态 ----------------------------------------------------
-    private bool _penDown, _penInRange, _penInverted;
+    private bool _penDown, _penInverted;
+    private StylusDevice? _nearbyPen;
     private bool _eraseByButton;          // 这次擦除是按住笔上的橡皮键触发的（而不是工具栏橡皮）
     private long _lastPenTick = -100000;
     private HashSet<int> _penTabletIds = new HashSet<int>();
-    private readonly HashSet<int> _rejectedTouches = new HashSet<int>();
-    private bool _manipulating, _manipBlocked;
-    private long _manipStartTick;
-    private double _manipViewX, _manipViewY, _manipZoom;
+    private readonly TouchNavigation _touch = new();
+    private long _touchStartTick;
+    private double _touchViewX, _touchViewY, _touchZoom;
 
     /// <summary>笔迹内容发生变化（新增/擦除/撤销/重做）。</summary>
     public event Action? ContentChanged;
@@ -137,7 +153,6 @@ public sealed class InkSurface : FrameworkElement
     {
         ClipToBounds = true;
         Focusable = false;
-        IsManipulationEnabled = true;
         Cursor = Cursors.Cross;
 
         // 关掉会给落笔引入延迟或干扰的系统手势
@@ -146,6 +161,9 @@ public sealed class InkSurface : FrameworkElement
         Stylus.SetIsTapFeedbackEnabled(this, false);
         Stylus.SetIsTouchFeedbackEnabled(this, false);
 
+        _imageLayer.Transform = _viewTransform;
+        RenderOptions.SetBitmapScalingMode(_imageLayer, BitmapScalingMode.HighQuality);
+        _dryRoot.Transform = _viewTransform;
         _selLayer.Transform = _selTransform;
         AddVisualChild(_dryRoot);
         AddVisualChild(_selLayer);
@@ -164,15 +182,18 @@ public sealed class InkSurface : FrameworkElement
         }
         _ring.Opacity = 0;
 
-        _motionTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(160) };
+        _motionTimer = new DispatcherTimer(DispatcherPriority.Background);
         _motionTimer.Tick += OnMotionSettled;
+
+        _holdTimer = new DispatcherTimer(DispatcherPriority.Background);
+        _holdTimer.Tick += OnShapeHold;
 
         // 写完一小会儿后，把刚写的矢量笔画烘进所在图块的位图。
         _foldTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(400) };
         _foldTimer.Tick += (_, _) =>
         {
             _foldTimer.Stop();
-            if (_page != null && ActualWidth > 0) SyncRaster();
+            ScheduleBackfill();
         };
 
         Loaded += (_, _) =>
@@ -228,7 +249,7 @@ public sealed class InkSurface : FrameworkElement
     public bool CanUndo => _page != null && _page.CanUndo;
     public bool CanRedo => _page != null && _page.CanRedo;
 
-    private bool Busy => _penMode != Mode.None || _mouseMode != Mode.None;
+    private bool Busy => _penMode != Mode.None || _mouseMode != Mode.None || _imagePart != ImagePart.None;
 
     /// <summary>切换到另一页（秒切：旧页的 Visual 全部释放，新页只实体化视口内的图块）。</summary>
     public void SetPage(InkPage page)
@@ -242,37 +263,43 @@ public sealed class InkSurface : FrameworkElement
         foreach (TileNode node in _realized) ReleaseNode(node);
         _realized.Clear();
         _dryRoot.Children.Clear();
+        _query.Clear();
+        _eraseQuery.Clear();
+        _eraseHits.Clear();
+        _visibleJobs.Clear();
+        _prefetchJobs.Clear();
+        _covered = Rect.Empty;
+        _baseX = page.ViewX;
+        _baseY = page.ViewY;
         _realizedStrokes = 0;
         _dirty.Clear();
         _foldTimer.Stop();
 
         _page = page;
         _wet.Zoom = page.Zoom;
+        RedrawImages();
         SnapView();
         ApplyView();
         HistoryChanged?.Invoke();
     }
 
-    public void Undo()
-    {
-        if (_page == null || Busy) return;
-        EditOp? op = _page.PopUndo();
-        if (op == null) return;
-        ClearSelection();
-        foreach (InkStroke s in op.Added) DeleteStroke(s);
-        foreach (InkStroke s in op.Removed) InsertStroke(s);
-        FlushDirty();
-        NotifyChanged();
-    }
+    public void Undo() => ReplayEdit(undo: true);
 
-    public void Redo()
+    public void Redo() => ReplayEdit(undo: false);
+
+    private void ReplayEdit(bool undo)
     {
         if (_page == null || Busy) return;
-        EditOp? op = _page.PopRedo();
+        EditOp? op = undo ? _page.PopUndo() : _page.PopRedo();
         if (op == null) return;
         ClearSelection();
-        foreach (InkStroke s in op.Removed) DeleteStroke(s);
-        foreach (InkStroke s in op.Added) InsertStroke(s);
+        if (op.ImageIndex >= 0)
+        {
+            ApplyImageEdit(op, undo);
+            return;
+        }
+        DeleteStrokes(undo ? op.Added : op.Removed);
+        InsertStrokes(undo ? op.Removed : op.Added);
         FlushDirty();
         NotifyChanged();
     }
@@ -304,6 +331,9 @@ public sealed class InkSurface : FrameworkElement
     /// <summary>结束并提交任何进行中的笔画（翻页、关闭窗口前调用）。</summary>
     public void FinishInput()
     {
+        StopTouch();
+        StopInertia();
+        if (_wet.StrokeActive) _wet.AbortStroke();
         if (_penMode != Mode.None)
         {
             EndPenContact();
@@ -464,6 +494,7 @@ public sealed class InkSurface : FrameworkElement
     {
         // 纯白背景；同时让整个区域可命中。
         dc.DrawRectangle(Brushes.White, null, new Rect(RenderSize));
+        dc.DrawDrawing(_imageLayer);
     }
 
     protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
@@ -540,28 +571,55 @@ public sealed class InkSurface : FrameworkElement
 
     private void MotionTick()
     {
+        _lastMotion = Environment.TickCount64;
+        if (!_inMotion)
+        {
+            _motionTimer.Interval = TimeSpan.FromMilliseconds(SettleMs);
+            _motionTimer.Start();
+        }
         _inMotion = true;
-        _motionTimer.Stop();
-        _motionTimer.Start();
-        ApplyView();
+        UpdateViewTransform();
+        // 手指移动时只改一个矩阵。越过预取缓冲或倍率明显变化才在下一帧更新图块。
+        double ratio = _page!.Zoom * _dpi / _rasterScale;
+        if (!_covered.Contains(VisibleWorldRect()) || ratio > 1.35 || ratio < 0.7)
+            ScheduleBackfill();
     }
 
     private void OnMotionSettled(object? sender, EventArgs e)
     {
         _motionTimer.Stop();
+        long remaining = SettleMs - (Environment.TickCount64 - _lastMotion);
+        if (remaining > 0)
+        {
+            _motionTimer.Interval = TimeSpan.FromMilliseconds(remaining);
+            _motionTimer.Start();
+            return;
+        }
         _inMotion = false;
         SnapView();
         ApplyView();   // 位图按最终缩放在后台重出一遍
         ViewSettled?.Invoke();
     }
 
-    private Matrix NodeMatrix(TileNode node)
+    private void UpdateViewTransform()
     {
         InkPage page = _page!;
         double z = page.Zoom;
-        // 在 double 精度下直接算出"图块局部 → 屏幕"的矩阵，
-        // 渲染线程里永远不会出现两个巨大坐标相减的情况。
-        return new Matrix(z, 0, 0, z, (node.OriginX - page.ViewX) * z, (node.OriginY - page.ViewY) * z);
+        if (Math.Abs(_baseX - page.ViewX) * z > 4096 || Math.Abs(_baseY - page.ViewY) * z > 4096)
+        {
+            // 长距离滚动时重新选原点，避免把巨大的世界坐标交给单精度合成器。
+            _baseX = page.ViewX;
+            _baseY = page.ViewY;
+            foreach (TileNode node in _realized)
+                node.Visual!.Offset = new Vector(node.OriginX - _baseX, node.OriginY - _baseY);
+            RedrawImages();
+        }
+        _viewTransform.Matrix = new Matrix(z, 0, 0, z, (_baseX - page.ViewX) * z, (_baseY - page.ViewY) * z);
+        if (HasSelection || _lasso.Count > 0)
+        {
+            if (_selLifted) UpdateSelectionTransform();
+            UpdateSelectionOverlay();
+        }
     }
 
     /// <summary>
@@ -583,166 +641,85 @@ public sealed class InkSurface : FrameworkElement
         return new Rect(page.ViewX, page.ViewY, ActualWidth / page.Zoom, ActualHeight / page.Zoom);
     }
 
-    /// <summary>
-    /// 让可视树与当前视口一致：剔除离开视口的图块、实体化进入视口的图块、更新变换。
-    /// 每次平移/缩放增量都会同步调用（代价只是几百个矩阵赋值）。
-    /// </summary>
     private void ApplyView()
     {
-        InkPage? page = _page;
-        if (page == null || ActualWidth <= 0 || ActualHeight <= 0) return;
-
-        UpdateRasterScale();
-        FlushDirty();
-        Rect visible = VisibleWorldRect();
-        double margin = PrefetchMargin / page.Zoom;
-        Rect prefetch = Rect.Inflate(visible, margin, margin);
-        Rect keep = Rect.Inflate(visible, margin * KeepFactor, margin * KeepFactor);
-
-        // 1) 剔除：离视口足够远的图块，连同它的 Visual 和几何一起释放。
-        for (int i = _realized.Count - 1; i >= 0; i--)
-        {
-            TileNode node = _realized[i];
-            if (!node.ContentBounds.IntersectsWith(keep))
-            {
-                _realized.RemoveAt(i);
-                _dryRoot.Children.RemoveAt(i);
-                _realizedStrokes -= node.Strokes.Count;
-                ReleaseNode(node);
-                _dbgReleaseCount++;
-            }
-        }
-
-        // 2) 实体化
-        _query.Clear();
-        page.Query(prefetch, _query);
-        if (RealizePass(visible, 8)) ScheduleBackfill();
-
-        // 3) 更新所有已实体化图块的变换。
-        foreach (TileNode node in _realized)
-            node.Transform!.Matrix = NodeMatrix(node);
-
-        SyncRaster();
-
-        // 选框 / 套索是画在屏幕坐标里的，视口动了要跟着重画。
-        if (_sel.Count > 0 || _lasso.Count > 0)
-        {
-            if (_selLifted) UpdateSelectionTransform();
-            UpdateSelectionOverlay();
-        }
+        if (_page == null || ActualWidth <= 0 || ActualHeight <= 0) return;
+        UpdateViewTransform();
+        RefreshTiles();
     }
 
     private void ScheduleBackfill()
     {
         if (_backfillPending) return;
         _backfillPending = true;
-        CompositionTarget.Rendering += OnBackfillFrame;   // 下一帧再继续，天然按帧节流
+        CompositionTarget.Rendering += OnBackfillFrame;
     }
 
     private void OnBackfillFrame(object? sender, EventArgs e)
     {
         CompositionTarget.Rendering -= OnBackfillFrame;
-        Backfill();
+        _backfillPending = false;
+        RefreshTiles();
     }
 
-    /// <summary>分帧补齐尚未实体化的图块，每次最多占用几毫秒，避免长卡顿。</summary>
-    private void Backfill()
+    /// <summary>按最新视口重建待办列表。只有真正拿到空闲工作线程时才复制笔画引用。</summary>
+    private void RefreshTiles()
     {
-        _backfillPending = false;
         InkPage? page = _page;
-        if (page == null || ActualWidth <= 0) return;
-
+        if (page == null || ActualWidth <= 0 || ActualHeight <= 0) return;
         UpdateRasterScale();
         Rect visible = VisibleWorldRect();
+        if (page.Images.Count > 0 && !_imageCoverage.Contains(visible)) RedrawImages();
         double margin = PrefetchMargin / page.Zoom;
-        Rect prefetch = Rect.Inflate(visible, margin, margin);
+        _covered = Rect.Inflate(visible, margin / 3, margin / 3);
+        Rect keep = Rect.Inflate(visible, margin * KeepFactor, margin * KeepFactor);
+        for (int i = _realized.Count - 1; i >= 0; i--)
+        {
+            TileNode node = _realized[i];
+            if (node.ContentBounds.IntersectsWith(keep)) continue;
+            _realized.RemoveAt(i);
+            _dryRoot.Children.RemoveAt(i);
+            _realizedStrokes -= node.Strokes.Count;
+            ReleaseNode(node);
+            _dbgReleaseCount++;
+        }
 
+        _visibleJobs.Clear();
+        _prefetchJobs.Clear();
         _query.Clear();
-        page.Query(prefetch, _query);
-        bool more = RealizePass(visible, 4);
-
-        foreach (TileNode node in _realized)
-            if (node.Transform != null) node.Transform.Matrix = NodeMatrix(node);
-        SyncRaster();
-        if (more) ScheduleBackfill();
-    }
-
-    /// <summary>
-    /// 对 _query 里尚未实体化的图块做一轮处理，返回是否还有"现在就能做但预算用完了"的工作。
-    ///   · 几何已由后台算好的：直接挂上可视树（很便宜）
-    ///   · 已经露在视口里但还没算好的：在 UI 线程同步算（受预算限制），不让用户看到空白
-    ///   · 只在预取区里的：丢给线程池预计算，算完会回来触发 Backfill
-    /// 平移时图块总是先进入预取区，所以正常滑动几乎全走第一条路径。
-    /// </summary>
-    private bool RealizePass(Rect visible, double budgetMs)
-    {
+        page.Query(Rect.Inflate(visible, margin, margin), _query);
         long start = Stopwatch.GetTimestamp();
-        bool more = false;
         foreach (TileNode node in _query)
         {
-            if (node.Visual != null) continue;
-            bool vis = node.ContentBounds.IntersectsWith(visible);
-            if (RasterOk(node))
+            bool visibleNow = node.ContentBounds.IntersectsWith(visible);
+            if (!RasterOk(node))
             {
-                // 位图模式：已露出的在预算内当场画（一块约 1~3ms），其余全部交给线程池，
-                // 画好后回到 UI 线程只是贴一张图。
-                if (vis && !node.Rastering && ElapsedMs(start) < budgetMs) RasterNow(node);
-                else QueueRaster(node);
+                // 超大稀疏笔迹保持矢量。捏合过程中沿用已有位图，停稳后再切换。
+                if (node.Vector || (_inMotion && node.Image != null && !node.NeedsRefresh)) continue;
+                if (ElapsedMs(start) >= 2) { ScheduleBackfill(); continue; }
+                if (node.Visual == null) RealizeVector(node);
+                else ConvertToVector(node);
+                continue;
             }
-            else if (node.Prepared || vis)
-            {
-                if (ElapsedMs(start) < budgetMs) RealizeVector(node);
-                else more = true;
-            }
-            else
-            {
-                Prepare(node);
-            }
+            if (node.Rastering || !NeedsRaster(node)) continue;
+            (visibleNow ? _visibleJobs : _prefetchJobs).Enqueue(node);
         }
-        return more;
+        PumpRaster();
     }
 
-    [ThreadStatic] private static StrokeTessellator? t_backgroundTessellator;
+    private bool NeedsRaster(TileNode node) =>
+        node.NeedsRefresh || node.Visual == null || node.Vector ||
+        (node.Image != null && node.BitmapScale != RasterScale(node)) ||
+        (node.Overlay != 0 && (!_foldTimer.IsEnabled || node.Overlay > MaxOverlay));
 
-    /// <summary>在线程池上为一个图块的所有笔画预先生成几何。</summary>
-    private void Prepare(TileNode node)
+    private void PumpRaster()
     {
-        if (node.Preparing || node.Prepared) return;
-        node.Preparing = true;
-
-        InkPage? page = _page;
-        InkStroke[] strokes = node.Strokes.ToArray();
-        double ox = node.OriginX, oy = node.OriginY;
-
-        System.Threading.Tasks.Task.Run(() =>
+        while (_running < RasterWorkers && (_visibleJobs.Count > 0 || _prefetchJobs.Count > 0))
         {
-            StrokeTessellator tess = t_backgroundTessellator ??= new StrokeTessellator(GeometryTolerance);
-            foreach (InkStroke s in strokes)
-            {
-                if (s.Geometry == null) s.Geometry = tess.Build(s.Points, s.Pressures, s.Size, ox, oy);
-            }
-        }).ContinueWith(_ => Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
-        {
-            node.Preparing = false;
-            if (node.Visual != null) return;
-
-            // 算完时图块可能已经不需要了（翻页、滑远了）：把几何还回去。
-            bool wanted = false;
-            if (ReferenceEquals(_page, page) && page != null && ActualWidth > 0)
-            {
-                double m = PrefetchMargin * KeepFactor / page.Zoom;
-                wanted = node.ContentBounds.IntersectsWith(Rect.Inflate(VisibleWorldRect(), m, m));
-            }
-            if (wanted)
-            {
-                node.Prepared = true;
-                ScheduleBackfill();
-            }
-            else
-            {
-                foreach (InkStroke s in strokes) s.Geometry = null;
-            }
-        })));
+            TileNode node = (_visibleJobs.Count > 0 ? _visibleJobs : _prefetchJobs).Dequeue();
+            if (node.Rastering || node.Strokes.Count == 0 || !RasterOk(node) || !NeedsRaster(node)) continue;
+            QueueRaster(node);
+        }
     }
 
     private const double GeometryTolerance = 0.04;
@@ -761,11 +738,8 @@ public sealed class InkSurface : FrameworkElement
     /// <summary>给图块建一个空的容器 Visual 并挂进可视树。</summary>
     private ContainerVisual AttachNode(TileNode node)
     {
-        var cv = new ContainerVisual();
-        var tf = new MatrixTransform(NodeMatrix(node));
-        cv.Transform = tf;
+        var cv = new ContainerVisual { Offset = new Vector(node.OriginX - _baseX, node.OriginY - _baseY) };
         node.Visual = cv;
-        node.Transform = tf;
 
         // 图块之间按"最近一次落笔"排序，尽量保证后写的压在先写的上面。
         int pos = _realized.Count;
@@ -796,17 +770,22 @@ public sealed class InkSurface : FrameworkElement
         node.Image = null;
         node.BitmapScale = 0;
         node.Overlay = 0;
+        node.NeedsRefresh = false;
         node.Vector = true;
         foreach (InkStroke s in node.Strokes) kids.Add(MakeVisual(s, node));
     }
 
-    /// <summary>这个图块在当前出图倍率下能否用一张位图表示。</summary>
+    /// <summary>高倍缩放时只对稀疏图块用矢量，密集图块限制像素数，避免一次创建数千个 Visual。</summary>
     private bool RasterOk(TileNode node)
     {
-        double s = _rasterScale;
-        return !s_disableCache && !node.NoRaster && s <= MaxRasterScale
-               && node.ContentBounds.Width * s <= MaxRasterPixels
-               && node.ContentBounds.Height * s <= MaxRasterPixels;
+        if (s_disableCache || node.NoRaster) return false;
+        return node.Strokes.Count > 24 || (_rasterScale <= 2.5 && RasterScale(node) == _rasterScale);
+    }
+
+    private double RasterScale(TileNode node)
+    {
+        double side = Math.Max(node.ContentBounds.Width, node.ContentBounds.Height);
+        return Math.Min(_rasterScale, MaxRasterPixels / side);
     }
 
     private void UpdateRasterScale()
@@ -824,11 +803,11 @@ public sealed class InkSurface : FrameworkElement
         }
     }
 
-    /// <summary>在 UI 线程上立刻把图块画成位图并贴上（落笔提交、擦除、撤销等必须当帧可见的情况）。</summary>
+    /// <summary>只用于小图块的即时编辑反馈，移动画布时不在 UI 线程上光栅化。</summary>
     private void RasterNow(TileNode node)
     {
         long t0 = Stopwatch.GetTimestamp();
-        TileBitmap? bmp = TileRasterizer.Current.Render(node.Strokes, node.Strokes.Count, node.ContentBounds, _rasterScale, MaxRasterPixels);
+        TileBitmap? bmp = TileRasterizer.Current.Render(node.Strokes, node.Strokes.Count, node.ContentBounds, RasterScale(node), MaxRasterPixels);
         if (bmp != null)
         {
             ApplyBitmap(node, bmp, node.Strokes.Count);
@@ -845,38 +824,48 @@ public sealed class InkSurface : FrameworkElement
     /// <summary>在线程池上把图块画成位图，画完回到 UI 线程贴图。</summary>
     private void QueueRaster(TileNode node)
     {
-        if (node.Rastering || node.Strokes.Count == 0) return;
+        _running++;
         node.Rastering = true;
-
-        InkPage? page = _page;
+        InkPage page = _page!;
         InkStroke[] strokes = node.Strokes.ToArray();
         Rect bounds = node.ContentBounds;
-        double scale = _rasterScale;
+        double scale = RasterScale(node);
         int epoch = node.Epoch;
 
-        System.Threading.Tasks.Task
-            .Run(() => TileRasterizer.Current.Render(strokes, strokes.Length, bounds, scale, MaxRasterPixels))
-            .ContinueWith(t => Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        System.Threading.Tasks.Task.Run(() =>
+        {
+            TileBitmap? bmp;
+            try
+            {
+                bmp = TileRasterizer.Current.Render(strokes, strokes.Length, bounds, scale, MaxRasterPixels);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+                bmp = null; // 单块失败保留矢量回退路径
+            }
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
             {
                 node.Rastering = false;
-                if (!ReferenceEquals(_page, page) || page == null || node.Strokes.Count == 0 || ActualWidth <= 0) return;
-
-                if (node.Visual == null)
+                _running--;
+                if (ReferenceEquals(page, _page) && node.Strokes.Count != 0 && ActualWidth > 0)
                 {
-                    // 画完时图块可能已经滑远了：结果直接丢掉。
-                    double m = PrefetchMargin * KeepFactor / page.Zoom;
-                    if (!node.ContentBounds.IntersectsWith(Rect.Inflate(VisibleWorldRect(), m, m))) return;
+                    double m = PrefetchMargin / page.Zoom;
+                    if (node.ContentBounds.IntersectsWith(Rect.Inflate(VisibleWorldRect(), m, m)))
+                    {
+                        // 旧任务不能覆盖擦除、撤销或更新倍率的结果。
+                        if (epoch == node.Epoch && RasterOk(node) &&
+                            (node.Image == null || scale == RasterScale(node)))
+                        {
+                            if (bmp != null) ApplyBitmap(node, bmp, strokes.Length);
+                            else node.NoRaster = true;
+                        }
+                        if (!RasterOk(node) || NeedsRaster(node)) ScheduleBackfill();
+                    }
                 }
-
-                TileBitmap? bmp = t.IsCompletedSuccessfully ? t.Result : null;
-                if (bmp == null)
-                    node.NoRaster = true;
-                else if (epoch == node.Epoch && (!node.Vector || RasterOk(node)))
-                    ApplyBitmap(node, bmp, strokes.Length);
-
-                // 结果过期、倍率又变了、或还有没烘进去的笔画：下一帧统一检查并补排。
-                ScheduleBackfill();
-            })));
+                PumpRaster();
+            }));
+        });
     }
 
     /// <summary>
@@ -888,6 +877,7 @@ public sealed class InkSurface : FrameworkElement
         ContainerVisual cv = node.Visual ?? AttachNode(node);
         VisualCollection kids = cv.Children;
 
+        bool hadVectors = node.Vector || node.Overlay > 0;
         if (node.Vector)
         {
             kids.Clear();
@@ -904,6 +894,7 @@ public sealed class InkSurface : FrameworkElement
         using (DrawingContext dc = node.Image.RenderOpen())
             dc.DrawImage(bmp.Bitmap, new Rect(bmp.X - node.OriginX, bmp.Y - node.OriginY, bmp.Width, bmp.Height));
         node.BitmapScale = bmp.Scale;
+        node.NeedsRefresh = false;
 
         List<InkStroke> strokes = node.Strokes;
         int total = strokes.Count;
@@ -916,10 +907,9 @@ public sealed class InkSurface : FrameworkElement
             kids.RemoveAt(1);
             node.Overlay--;
         }
-        for (int i = 0; i < baked; i++)
+        if (hadVectors)
         {
-            strokes[i].Visual = null;
-            strokes[i].Geometry = null;
+            for (int i = 0; i < baked; i++) strokes[i].Visual = null;
         }
         // 位图里没有、也还没有矢量叠加的笔画补上。
         for (int i = total - pending + node.Overlay; i < total; i++)
@@ -931,62 +921,37 @@ public sealed class InkSurface : FrameworkElement
 
     private void MarkDirty(TileNode node)
     {
-        if (!_dirty.Contains(node)) _dirty.Add(node);
+        node.NeedsRefresh = true;
+        _dirty.Add(node);
     }
 
-    /// <summary>把被"非追加"编辑（擦除、撤销、移动）改动过的图块立刻重画，保证当帧可见。</summary>
+    /// <summary>小图块的擦除即时反馈；大图块和批量编辑合并到帧末，避免阻塞触摸输入。</summary>
     private void FlushDirty()
     {
         if (_dirty.Count == 0) return;
+        long start = Stopwatch.GetTimestamp();
         foreach (TileNode node in _dirty)
         {
             if (node.Visual == null || node.Vector || node.Strokes.Count == 0) continue;
-            if (RasterOk(node)) RasterNow(node);
-            else ConvertToVector(node);
+            double scale = RasterScale(node);
+            if (node.Strokes.Count <= 48 && node.ContentBounds.Width * node.ContentBounds.Height * scale * scale < 350000
+                && ElapsedMs(start) < 1.5 && RasterOk(node))
+                RasterNow(node);
+            else ScheduleBackfill();
         }
         _dirty.Clear();
     }
 
-    /// <summary>
-    /// 让每个已实体化图块的表示方式跟上当前倍率：倍率变了的后台重出位图，
-    /// 放得太大的改矢量，缩回来的改回位图，攒着的新笔画烘进位图。
-    /// </summary>
-    private void SyncRaster()
-    {
-        bool fold = !_foldTimer.IsEnabled;
-        for (int i = 0; i < _realized.Count; i++)
-        {
-            TileNode node = _realized[i];
-            bool raster = RasterOk(node);
-            if (node.Vector)
-            {
-                if (raster) QueueRaster(node);
-            }
-            else if (!raster)
-            {
-                if (!_inMotion) ConvertToVector(node);   // 运动中先拉伸着用，停稳再换
-            }
-            else if (node.BitmapScale != _rasterScale || (fold && node.Overlay > 0))
-            {
-                QueueRaster(node);
-            }
-        }
-    }
-
     private static void ReleaseNode(TileNode node)
     {
-        foreach (InkStroke s in node.Strokes)
-        {
-            s.Visual = null;
-            s.Geometry = null;
-        }
-        node.Prepared = false;
+        if (node.Vector || node.Overlay > 0)
+            foreach (InkStroke s in node.Strokes) s.Visual = null;
+        node.NeedsRefresh = false;
         node.Image = null;
         node.BitmapScale = 0;
         node.Overlay = 0;
         node.Vector = false;
         node.Visual = null;
-        node.Transform = null;
     }
 
     private void UnrealizeNode(TileNode node)
@@ -1003,10 +968,11 @@ public sealed class InkSurface : FrameworkElement
 
     private DrawingVisual MakeVisual(InkStroke s, TileNode node)
     {
+        if (s.Visual != null) return s.Visual;
         var dv = new DrawingVisual();
         using (DrawingContext dc = dv.RenderOpen())
         {
-            Geometry g = s.Geometry ??= _tess.Build(s.Points, s.Pressures, s.Size, node.OriginX, node.OriginY);
+            Geometry g = _tess.Build(s.Points, s.Pressures, s.Size, node.OriginX, node.OriginY);
             dc.DrawGeometry(BrushFor(s.Color), null, g);
         }
         s.Visual = dv;
@@ -1063,6 +1029,26 @@ public sealed class InkSurface : FrameworkElement
     //  笔画增删
     // =======================================================================
 
+    private void InsertStrokes(IReadOnlyList<InkStroke> strokes)
+    {
+        if (strokes.Count <= MaxOverlay)
+        {
+            foreach (InkStroke stroke in strokes) InsertStroke(stroke);
+            return;
+        }
+        // 批量移动或撤销只提交索引，下一帧按图块更新，避免逐笔创建大量临时 Visual。
+        foreach (InkStroke s in strokes)
+        {
+            TileNode node = _page!.Add(s, out _);
+            node.Epoch++;
+            if (node.Visual == null) continue;
+            _realizedStrokes++;
+            if (node.Vector) UnrealizeNode(node);
+            else MarkDirty(node);
+        }
+        ScheduleBackfill();
+    }
+
     private void InsertStroke(InkStroke s)
     {
         InkPage page = _page!;
@@ -1077,6 +1063,7 @@ public sealed class InkSurface : FrameworkElement
             if (node.Vector)
             {
                 node.Visual.Children.Insert(index, MakeVisual(s, node));
+                if (RasterOk(node)) ScheduleBackfill();
             }
             else if (appended)
             {
@@ -1085,7 +1072,7 @@ public sealed class InkSurface : FrameworkElement
                 node.Overlay++;
                 if (node.Overlay > MaxOverlay && RasterOk(node))
                 {
-                    QueueRaster(node);
+                    ScheduleBackfill();
                 }
                 else
                 {
@@ -1116,13 +1103,39 @@ public sealed class InkSurface : FrameworkElement
             double margin = PrefetchMargin / page.Zoom;
             if (node.ContentBounds.IntersectsWith(Rect.Inflate(visible, margin, margin)))
             {
-                if (RasterOk(node)) RasterNow(node);
-                else RealizeVector(node);
+                if (appended && RasterOk(node))
+                {
+                    AttachNode(node).Children.Add(MakeVisual(s, node));
+                    node.Overlay = 1;
+                    if (node.Strokes.Count > 1) node.NeedsRefresh = true;
+                    ScheduleBackfill();
+                }
+                else if (!RasterOk(node)) RealizeVector(node);
+                else ScheduleBackfill();
             }
         }
     }
 
-    private void DeleteStroke(InkStroke s)
+    private void DeleteStrokes(IReadOnlyList<InkStroke> strokes)
+    {
+        if (strokes.Count == 0) return;
+        if (strokes.Count == 1)
+        {
+            InkStroke s = strokes[0];
+            if (s.Owner is not TileNode node) return;
+            RemoveVisual(s);
+            _page!.Remove(s);
+            if (node.Strokes.Count == 0 && node.Visual != null) UnrealizeNode(node);
+            return;
+        }
+        foreach (InkStroke s in strokes) RemoveVisual(s);
+        _page!.RemoveMany(strokes, _affected);
+        foreach (TileNode node in _affected)
+            if (node.Strokes.Count == 0 && node.Visual != null) UnrealizeNode(node);
+        _affected.Clear();
+    }
+
+    private void RemoveVisual(InkStroke s)
     {
         TileNode? node = s.Owner;
         if (node == null) return;
@@ -1141,16 +1154,16 @@ public sealed class InkSurface : FrameworkElement
             }
         }
         s.Visual = null;
-        s.Geometry = null;
         node.Epoch++;
-
-        _page!.Remove(s);
-        if (node.Strokes.Count == 0 && node.Visual != null) UnrealizeNode(node);
     }
 
-    private void NotifyChanged()
+    private void NotifyChanged(bool images = false)
     {
-        if (_page != null) _page.Dirty = true;
+        if (_page != null)
+        {
+            if (images) _page.ImagesDirty = true;
+            else _page.Dirty = true;
+        }
         ContentChanged?.Invoke();
         HistoryChanged?.Invoke();
     }
@@ -1164,7 +1177,7 @@ public sealed class InkSurface : FrameworkElement
 
     // ---- 套索选择 / 移动 --------------------------------------------------
 
-    public bool HasSelection => _sel.Count > 0;
+    public bool HasSelection => _sel.Count > 0 || HasImageSelection;
 
     private static Pen MakeSelectionPen()
     {
@@ -1188,6 +1201,13 @@ public sealed class InkSurface : FrameworkElement
     /// <summary>取消选择（不改动笔迹）。</summary>
     public void ClearSelection()
     {
+        if (HasImageSelection)
+        {
+            if (_touch.Active && _imagePart != ImagePart.None) StopTouch(cancelImage: true);
+            else EndImageDrag(cancel: true);
+            SelectImage(-1);
+            return;
+        }
         if (_selLifted) DropSelection();
         if (_sel.Count == 0 && _lasso.Count == 0) return;
         _sel.Clear();
@@ -1196,14 +1216,20 @@ public sealed class InkSurface : FrameworkElement
         UpdateSelectionOverlay();
     }
 
-    /// <summary>删除选中的笔迹（Delete 键），可撤销。</summary>
+    /// <summary>删除选中的笔迹或图片（Delete 键），可撤销。</summary>
     public void DeleteSelection()
     {
-        if (_page == null || Busy || _sel.Count == 0) return;
+        if (_page == null || Busy) return;
+        if (HasImageSelection)
+        {
+            CommitImageEdit(_imageIndex, SelectedImage, null);
+            return;
+        }
+        if (_sel.Count == 0) return;
         InkStroke[] removed = _sel.ToArray();
         _sel.Clear();
         _selBounds = Rect.Empty;
-        foreach (InkStroke s in removed) DeleteStroke(s);
+        DeleteStrokes(removed);
         FlushDirty();
         _page.PushEdit(new EditOp(Array.Empty<InkStroke>(), removed));
         UpdateSelectionOverlay();
@@ -1242,6 +1268,10 @@ public sealed class InkSurface : FrameworkElement
         SetInking(false);
         InkPage? page = _page;
         List<Point> poly = _lasso;
+        // 轻点选图片；从图上起笔画圈仍可选中上面的批注。
+        if (page != null && poly.Count > 0 && page.Images.Count > 0 &&
+            poly.TrueForAll(p => (p - poly[0]).Length * page.Zoom < 6) && SelectImageAt(poly[0]))
+            return;
         if (page != null && poly.Count >= 3)
         {
             Rect lb = Rect.Empty;
@@ -1321,14 +1351,15 @@ public sealed class InkSurface : FrameworkElement
         InkPage? page = _page;
         if (page == null || _selLifted || _sel.Count == 0) return;
 
-        foreach (InkStroke s in _sel) DeleteStroke(s);
+        DeleteStrokes(_sel);
         FlushDirty();
         _selLifted = true;
 
         double ox = _selBounds.X, oy = _selBounds.Y;
         VisualCollection kids = _selLayer.Children;
         kids.Clear();
-        TileBitmap? bmp = TileRasterizer.Current.Render(_sel, _sel.Count, _selBounds, page.Zoom * _dpi, 4096);
+        double scale = Math.Min(page.Zoom * _dpi, MaxRasterPixels / Math.Max(_selBounds.Width, _selBounds.Height));
+        TileBitmap? bmp = TileRasterizer.Current.Render(_sel, _sel.Count, _selBounds, scale, MaxRasterPixels);
         if (bmp != null)
         {
             var dv = new DrawingVisual();
@@ -1338,7 +1369,7 @@ public sealed class InkSurface : FrameworkElement
         }
         else
         {
-            // 选区在当前倍率下太大，放不进一张贴图：退回逐笔矢量。
+            // 位图无法生成时退回逐笔矢量。
             foreach (InkStroke s in _sel)
             {
                 var dv = new DrawingVisual();
@@ -1368,7 +1399,7 @@ public sealed class InkSurface : FrameworkElement
 
         if (d.X == 0 && d.Y == 0)
         {
-            foreach (InkStroke s in _sel) InsertStroke(s);
+            InsertStrokes(_sel);
             FlushDirty();
             UpdateSelectionOverlay();
             return;
@@ -1382,8 +1413,8 @@ public sealed class InkSurface : FrameworkElement
             var pts = new Point[s.Points.Length];
             for (int k = 0; k < pts.Length; k++) pts[k] = s.Points[k] + d;
             moved[i] = new InkStroke(pts, s.Pressures, s.Color, s.Size) { Z = s.Z };
-            InsertStroke(moved[i]);
         }
+        InsertStrokes(moved);
         FlushDirty();
         page.PushEdit(new EditOp(moved, original));
 
@@ -1411,6 +1442,10 @@ public sealed class InkSurface : FrameworkElement
         using (DrawingContext dc = _selOverlay.RenderOpen())
         {
             if (page == null) { /* 清空 */ }
+            else if (HasImageSelection)
+            {
+                noInk = DrawImageSelection(dc);
+            }
             else if (_lasso.Count > 1)
             {
                 double z = page.Zoom;
@@ -1439,6 +1474,7 @@ public sealed class InkSurface : FrameworkElement
 
     private void CancelStroke()
     {
+        _holdTimer.Stop();
         SetInking(false);
         _pts.Clear();
         _prs.Clear();
@@ -1448,6 +1484,11 @@ public sealed class InkSurface : FrameworkElement
 
     private void BeginStroke()
     {
+        _mouseStroke = _mouseMode == Mode.Ink;
+        _dismissImageOnTap = HasImageSelection;
+        ClearSelection();
+        _holdTimer.Stop();
+        _holdCount = 0;
         _pts.Clear();
         _prs.Clear();
         _filter = new StrokeFilter(InkMath.MinPointDistance);
@@ -1462,6 +1503,19 @@ public sealed class InkSurface : FrameworkElement
             _pts.Add(ToWorld(sx, sy));
             _prs.Add(pressure);
             _hasTail = false;
+            var tip = new Point(sx, sy);
+            if (_holdCount == 0 || (tip - _holdAnchor).LengthSquared > HoldRadius * HoldRadius)
+            {
+                _holdAnchor = tip;
+                _holdCount = _pts.Count;
+                _holdDeadline = Environment.TickCount64 + ShapeHoldMs;
+                // 高频笔数据包只更新截止时间，不反复注册计时器。
+                if (_holdCount > 1 && !_holdTimer.IsEnabled)
+                {
+                    _holdTimer.Interval = TimeSpan.FromMilliseconds(ShapeHoldMs);
+                    _holdTimer.Start();
+                }
+            }
         }
         else
         {
@@ -1472,13 +1526,50 @@ public sealed class InkSurface : FrameworkElement
         }
     }
 
-    private void EndStroke()
+    private void OnShapeHold(object? sender, EventArgs e)
     {
+        _holdTimer.Stop();
+        if (_page == null || (_penMode != Mode.Ink && _mouseMode != Mode.Ink)) return;
+        long remaining = _holdDeadline - Environment.TickCount64;
+        if (remaining > 0)
+        {
+            _holdTimer.Interval = TimeSpan.FromMilliseconds(remaining);
+            _holdTimer.Start();
+            return;
+        }
+
+        // 只看停稳前的轨迹，忽略停留期间的压力和细小抖动。未匹配就继续正常书写。
+        Point[]? shape = ShapeRecognizer.Fit(_pts, _holdCount, _page.Zoom);
+        if (shape == null) return;
+        float pressure = 0;
+        for (int i = 0; i < _holdCount; i++) pressure += _prs[i];
+        var pressures = new float[shape.Length];
+        Array.Fill(pressures, Math.Clamp(pressure / _holdCount, 0.25f, 1f));
+
+        // 立即用规整的笔画替换湿墨迹。剩余接触直到抬笔不再追加点或重复提交。
+        if (_penMode == Mode.Ink) _penMode = Mode.Idle;
+        if (_mouseMode == Mode.Ink) _mouseMode = Mode.Idle;
+        _wet.AbortStroke();
+        EndStroke(new InkStroke(shape, pressures, _color, _size));
+    }
+
+    private void EndStroke(InkStroke? shape = null)
+    {
+        _holdTimer.Stop();
         SetInking(false);
         InkPage? page = _page;
         if (page == null || _pts.Count == 0) return;
 
-        if (_hasTail)
+        // 鼠标轻点图片可再次选中。笔尖在未选中的题图上仍能正常点写。
+        if (shape == null && _holdCount == 1 &&
+            ((_mouseStroke && SelectImageAt(_pts[0])) || _dismissImageOnTap))
+        {
+            _pts.Clear();
+            _prs.Clear();
+            return;
+        }
+
+        if (shape == null && _hasTail)
         {
             Point w = ToWorld(_tail.X, _tail.Y);
             Point last = _pts[_pts.Count - 1];
@@ -1491,7 +1582,8 @@ public sealed class InkSurface : FrameworkElement
             }
         }
 
-        var stroke = new InkStroke(_pts.ToArray(), _prs.ToArray(), _color, _size) { Z = page.NextZ++ };
+        var stroke = shape ?? new InkStroke(_pts.ToArray(), _prs.ToArray(), _color, _size);
+        stroke.Z = page.NextZ++;
         InsertStroke(stroke);
         page.PushEdit(new EditOp(new[] { stroke }, Array.Empty<InkStroke>()));
         _pts.Clear();
@@ -1551,11 +1643,8 @@ public sealed class InkSurface : FrameworkElement
             }
         }
 
-        foreach (InkStroke s in _eraseHits)
-        {
-            DeleteStroke(s);
-            _erased!.Add(s);
-        }
+        DeleteStrokes(_eraseHits);
+        _erased!.AddRange(_eraseHits);
         FlushDirty();
     }
 
@@ -1607,7 +1696,8 @@ public sealed class InkSurface : FrameworkElement
     //  笔输入（UI 线程；湿墨迹已由实时线程画好）
     // =======================================================================
 
-    private bool PenActive => _penDown || _penInRange || Environment.TickCount64 - _lastPenTick < PenCooldownMs;
+    private bool PenActive => _penDown || _nearbyPen is { IsValid: true, InRange: true }
+        || Environment.TickCount64 - _lastPenTick < PenCooldownMs;
 
     private static bool IsTouchDevice(StylusDevice? device)
     {
@@ -1664,23 +1754,24 @@ public sealed class InkSurface : FrameworkElement
     private void PenArrived(StylusEventArgs e)
     {
         NotePen(e.StylusDevice);
-        _penInRange = true;
+        _nearbyPen = e.StylusDevice;
         _penInverted = e.Inverted;
         _wet.InkEnabled = _tool == InkTool.Pen && !_penInverted;
         if (Cursor != Cursors.None) Cursor = Cursors.None;   // 笔尖下不显示光标
 
         // 防误触：笔一靠近，立刻终止正在进行的手指/手掌拖拽。
         StopInertia();
-        if (_manipulating && !_manipBlocked)
+        if (_touch.Active)
         {
-            _manipBlocked = true;
-            // 拖拽才刚开始就来了笔 → 基本可以确定是手掌先着屏，把画布恢复原位。
-            if (_page != null && Environment.TickCount64 - _manipStartTick < 500)
+            // 掌缘可能比笔尖先着屏。只回退刚开始的误触，不回退正常拖动。
+            bool palm = Environment.TickCount64 - _touchStartTick < 150;
+            StopTouch(cancelImage: palm);
+            if (_page != null && palm)
             {
-                _page.ViewX = _manipViewX;
-                _page.ViewY = _manipViewY;
-                _page.Zoom = _manipZoom;
-                _wet.Zoom = _manipZoom;
+                _page.ViewX = _touchViewX;
+                _page.ViewY = _touchViewY;
+                _page.Zoom = _touchZoom;
+                _wet.Zoom = _touchZoom;
                 ApplyView();
             }
         }
@@ -1713,7 +1804,7 @@ public sealed class InkSurface : FrameworkElement
     {
         base.OnStylusInAirMove(e);
         if (IsTouchDevice(e.StylusDevice)) return;
-        _penInRange = true;
+        _nearbyPen = e.StylusDevice;
         _lastPenTick = Environment.TickCount64;
 
         // 悬停时按下/松开橡皮键：马上同步给湿墨迹渲染器，
@@ -1730,6 +1821,11 @@ public sealed class InkSurface : FrameworkElement
     {
         base.OnStylusOutOfRange(e);
         if (IsTouchDevice(e.StylusDevice)) return;
+        if (_penMode != Mode.None)
+        {
+            EndPenContact();
+            ReleaseStylusCapture();
+        }
         PenLeft();
     }
 
@@ -1742,7 +1838,7 @@ public sealed class InkSurface : FrameworkElement
 
     private void PenLeft()
     {
-        _penInRange = false;
+        _nearbyPen = null;
         _penInverted = false;
         _lastPenTick = Environment.TickCount64;
         _wet.InkEnabled = _tool == InkTool.Pen;
@@ -1751,12 +1847,11 @@ public sealed class InkSurface : FrameworkElement
     protected override void OnStylusDown(StylusDownEventArgs e)
     {
         base.OnStylusDown(e);
-        if (IsTouchDevice(e.StylusDevice)) return;   // 手指：交给触摸/Manipulation 管线
+        if (IsTouchDevice(e.StylusDevice)) return;
         e.Handled = true;
         if (_page == null || _penMode != Mode.None) return;
 
-        NotePen(e.StylusDevice);
-        StopInertia();
+        PenArrived(e);
         if (_mouseMode != Mode.None)
         {
             EndMouseAction();
@@ -1764,8 +1859,6 @@ public sealed class InkSurface : FrameworkElement
         }
 
         _penDown = true;
-        _penInRange = true;
-        _penInverted = e.Inverted;
 
         StylusPointCollection pts = e.GetStylusPoints(this);
         if (pts.Count == 0) { _penDown = false; return; }
@@ -1781,6 +1874,7 @@ public sealed class InkSurface : FrameworkElement
         _eraseByButton = _tool != InkTool.Eraser && (e.Inverted || eraserButton);
         Mode mode;
         if (_tool == InkTool.Eraser || e.Inverted || eraserButton) mode = Mode.Erase;
+        else if (HitImage(p0) != ImagePart.None) mode = Mode.Image;
         else if (HitsSelection(p0)) mode = Mode.Move;
         else if (barrel || _tool == InkTool.Lasso) mode = Mode.Lasso;
         else mode = Mode.Ink;
@@ -1800,12 +1894,15 @@ public sealed class InkSurface : FrameworkElement
                 BeginMove(p0);
                 MoveTo(new Point(pts[pts.Count - 1].X, pts[pts.Count - 1].Y));
                 break;
+            case Mode.Image:
+                BeginImageDrag(p0);
+                MoveImageTo(new Point(pts[^1].X, pts[^1].Y));
+                break;
             case Mode.Lasso:
                 BeginLasso(p0);
                 for (int i = 1; i < pts.Count; i++) LassoTo(new Point(pts[i].X, pts[i].Y));
                 break;
             default:
-                ClearSelection();
                 BeginStroke();
                 for (int i = 0; i < pts.Count; i++) AddStrokePoint(pts[i].X, pts[i].Y, pts[i].PressureFactor);
                 break;
@@ -1826,6 +1923,9 @@ public sealed class InkSurface : FrameworkElement
                 break;
             case Mode.Move:
                 MoveTo(new Point(pts[pts.Count - 1].X, pts[pts.Count - 1].Y));
+                break;
+            case Mode.Image:
+                MoveImageTo(new Point(pts[^1].X, pts[^1].Y));
                 break;
         }
     }
@@ -1937,6 +2037,7 @@ public sealed class InkSurface : FrameworkElement
     protected override void OnLostStylusCapture(StylusEventArgs e)
     {
         base.OnLostStylusCapture(e);
+        if (IsTouchDevice(e.StylusDevice)) return;
         if (_penMode != Mode.None) EndPenContact();
     }
 
@@ -1957,6 +2058,7 @@ public sealed class InkSurface : FrameworkElement
             case Mode.Erase: EndErase(); break;
             case Mode.Lasso: EndLasso(); break;
             case Mode.Move: EndMove(); break;
+            case Mode.Image: EndImageDrag(); break;
         }
     }
 
@@ -1966,98 +2068,111 @@ public sealed class InkSurface : FrameworkElement
 
     protected override void OnPreviewTouchDown(TouchEventArgs e)
     {
-        int id = e.TouchDevice.Id;
-        _rejectedTouches.Remove(id);
-        StopInertia();   // 手指按住即停
+        base.OnPreviewTouchDown(e);
+        e.Handled = true;   // 不再等待 WPF Manipulation 启动，也不提升为鼠标输入。
+        StopInertia();
+        if (_page == null || _penMode != Mode.None || _mouseMode != Mode.None || PenActive) return;
 
-        Rect contact = e.GetTouchPoint(this).Bounds;
-        bool palm = contact.Width > PalmSize || contact.Height > PalmSize;
-
-        // 笔在屏幕附近（悬停/书写/刚离开）时，所有触点一律丢弃；大面积触点视为手掌。
-        if (PenActive || palm || _mouseMode != Mode.None)
+        TouchPoint p = e.GetTouchPoint(this);
+        if (p.Bounds.Width > PalmSize || p.Bounds.Height > PalmSize) return;
+        bool first = !_touch.Active;
+        if (first)
         {
-            _rejectedTouches.Add(id);
-            e.Handled = true;    // 标记已处理 → 不会进入 Manipulation，也不会被提升为鼠标事件
+            _touchStartTick = Environment.TickCount64;
+            _touchViewX = _page.ViewX;
+            _touchViewY = _page.ViewY;
+            _touchZoom = _page.Zoom;
+        }
+
+        int id = e.TouchDevice.Id;
+        if (!_touch.Begin(id, p.Position, e.Timestamp)) return;
+        if (!CaptureTouch(e.TouchDevice))
+        {
+            _touch.End(id, e.Timestamp);
             return;
         }
-        base.OnPreviewTouchDown(e);
+        if (first)
+        {
+            _touchStart = p.Position;
+            _touchMayTap = _sel.Count == 0 &&
+                (HasImageSelection || ImageAt(ToWorld(p.Position.X, p.Position.Y)) >= 0);
+            if (HitImage(p.Position) != ImagePart.None)
+            {
+                _touchMayTap = false;
+                BeginImageDrag(p.Position);
+            }
+        }
+        else
+        {
+            _touchMayTap = false;
+            _touchImagePinch = _imagePart != ImagePart.None;
+        }
     }
 
     protected override void OnPreviewTouchMove(TouchEventArgs e)
     {
-        if (_rejectedTouches.Contains(e.TouchDevice.Id))
-        {
-            e.Handled = true;
-            return;
-        }
         base.OnPreviewTouchMove(e);
+        e.Handled = true;
+        MoveTouch(e);
+    }
+
+    private void MoveTouch(TouchEventArgs e)
+    {
+        if (!_touch.Active || _page == null) return;
+        Point point = e.GetTouchPoint(this).Position;
+        if (_touchMayTap && (point - _touchStart).LengthSquared < 25) return;
+        _touchMayTap = false;
+        if (!_touch.Move(e.TouchDevice.Id, point, e.Timestamp,
+                         out Point origin, out Vector translation, out double scale)) return;
+        if (_imagePart != ImagePart.None)
+        {
+            if (!_touchImagePinch) MoveImageTo(point);
+            else
+            {
+                Point anchor = origin - translation;
+                Rect r = ScaleImage(_imagePreview, ToWorld(anchor.X, anchor.Y), scale);
+                r.Offset(translation / _page.Zoom);
+                PreviewImage(r);
+            }
+        }
+        else if (scale == 1) PanBy(translation.X, translation.Y);
+        else ApplyGesture(origin, translation, scale);
     }
 
     protected override void OnPreviewTouchUp(TouchEventArgs e)
     {
-        if (_rejectedTouches.Remove(e.TouchDevice.Id))
-        {
-            e.Handled = true;
-            return;
-        }
         base.OnPreviewTouchUp(e);
-    }
-
-    protected override void OnManipulationStarting(ManipulationStartingEventArgs e)
-    {
-        e.ManipulationContainer = this;
-        e.Mode = ManipulationModes.Translate | ManipulationModes.Scale;
         e.Handled = true;
-        base.OnManipulationStarting(e);
+        MoveTouch(e);
+        EndTouch(e, lostCapture: false);
+        if (e.TouchDevice.Captured == this) ReleaseTouchCapture(e.TouchDevice);
     }
 
-    protected override void OnManipulationStarted(ManipulationStartedEventArgs e)
+    protected override void OnLostTouchCapture(TouchEventArgs e)
     {
-        StopInertia();
-        _manipulating = true;
-        _manipBlocked = PenActive || Busy || _page == null;
-        _manipStartTick = Environment.TickCount64;
-        if (_page != null)
+        base.OnLostTouchCapture(e);
+        EndTouch(e, lostCapture: true);
+    }
+
+    private void EndTouch(TouchEventArgs e, bool lostCapture)
+    {
+        if (!_touch.Active) return;
+        Vector velocity = _touch.End(e.TouchDevice.Id, e.Timestamp);
+        if (_touch.Active) return;
+        if (_imagePart != ImagePart.None) EndImageDrag();
+        else if (!lostCapture && _touchMayTap)
         {
-            _manipViewX = _page.ViewX;
-            _manipViewY = _page.ViewY;
-            _manipZoom = _page.Zoom;
+            if (!SelectImageAt(ToWorld(_touchStart.X, _touchStart.Y)) && HasImageSelection)
+                ClearSelection();
         }
-        e.Handled = true;
-        base.OnManipulationStarted(e);
+        else if (!lostCapture && !Busy && !PenActive) StartInertia(velocity);
     }
 
-    protected override void OnManipulationDelta(ManipulationDeltaEventArgs e)
+    private void StopTouch(bool cancelImage = false)
     {
-        e.Handled = true;
-        if (_page == null || _manipBlocked || e.IsInertial || Busy)
-        {
-            e.Complete();
-            return;
-        }
-
-        ManipulationDelta delta = e.DeltaManipulation;
-        // 单指：只有 Translation；双指：Translation + Scale（以两指中心为锚点无级缩放）
-        ApplyGesture(e.ManipulationOrigin, delta.Translation, delta.Scale.X);
-    }
-
-    protected override void OnManipulationInertiaStarting(ManipulationInertiaStartingEventArgs e)
-    {
-        // 不用 WPF 内置的惯性（定时器驱动、不跟刷新率），改用自己按帧同步的惯性。
-        Vector velocity = e.InitialVelocities.LinearVelocity;
-        e.TranslationBehavior.DesiredDeceleration = 10.0;
-        e.ExpansionBehavior.DesiredDeceleration = 10.0;
-        e.RotationBehavior.DesiredDeceleration = 10.0;
-        e.Handled = true;
-        if (!_manipBlocked && !PenActive && !Busy) StartInertia(velocity);
-    }
-
-    protected override void OnManipulationCompleted(ManipulationCompletedEventArgs e)
-    {
-        _manipulating = false;
-        _manipBlocked = false;
-        e.Handled = true;
-        base.OnManipulationCompleted(e);
+        if (_touch.Active) EndImageDrag(cancelImage);
+        _touch.Reset();
+        ReleaseAllTouchCaptures();
     }
 
     // =======================================================================
@@ -2068,7 +2183,7 @@ public sealed class InkSurface : FrameworkElement
     {
         base.OnMouseDown(e);
         if (e.StylusDevice != null) return;
-        if (_page == null || Busy) return;
+        if (_page == null || Busy || _touch.Active) return;
 
         StopInertia();
         Point p = e.GetPosition(this);
@@ -2079,6 +2194,11 @@ public sealed class InkSurface : FrameworkElement
                 ClearSelection();
                 _mouseMode = Mode.Erase;
                 BeginErase(p);
+            }
+            else if (HitImage(p) != ImagePart.None)
+            {
+                _mouseMode = Mode.Image;
+                BeginImageDrag(p);
             }
             else if (HitsSelection(p))
             {
@@ -2092,7 +2212,6 @@ public sealed class InkSurface : FrameworkElement
             }
             else
             {
-                ClearSelection();
                 _mouseMode = Mode.Ink;
                 BeginStroke();
                 AddStrokePoint(p.X, p.Y, 0.5f);
@@ -2123,7 +2242,8 @@ public sealed class InkSurface : FrameworkElement
     {
         base.OnMouseMove(e);
         if (e.StylusDevice != null) return;
-        if (Cursor != Cursors.Cross) Cursor = Cursors.Cross;
+        Cursor cursor = HasImageSelection ? ImageCursor(e.GetPosition(this)) : Cursors.Cross;
+        if (Cursor != cursor) Cursor = cursor;
         if (_mouseMode == Mode.None || _page == null) return;
 
         Point p = e.GetPosition(this);
@@ -2140,6 +2260,9 @@ public sealed class InkSurface : FrameworkElement
                 break;
             case Mode.Move:
                 MoveTo(p);
+                break;
+            case Mode.Image:
+                MoveImageTo(p);
                 break;
             case Mode.Pan:
                 PanBy(p.X - _panLast.X, p.Y - _panLast.Y);
@@ -2159,6 +2282,7 @@ public sealed class InkSurface : FrameworkElement
             Point p = e.GetPosition(this);
             AddStrokePoint(p.X, p.Y, 0.5f);
         }
+        else if (_mouseMode == Mode.Image) MoveImageTo(e.GetPosition(this));
         EndMouseAction();
         ReleaseMouseCapture();
         e.Handled = true;

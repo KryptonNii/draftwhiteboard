@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using DraftWhiteboard.Ink;
 using DraftWhiteboard.Storage;
@@ -37,6 +38,7 @@ public partial class MainWindow : Window
     private readonly RadioButton[] _colorDots = new RadioButton[Presets.Length];
     private readonly DispatcherTimer _undimTimer;
     private readonly DispatcherTimer _settingsTimer;
+    private readonly DispatcherTimer _noticeTimer = new() { Interval = TimeSpan.FromSeconds(2.5) };
     private bool _initializing = true;
 
     public MainWindow(string[] args)
@@ -65,6 +67,20 @@ public partial class MainWindow : Window
         Surface.ViewSettled += () => _store.MarkMetaDirty();
         Surface.HistoryChanged += UpdateHistoryButtons;
         Surface.InkingChanged += OnInkingChanged;
+        Surface.ImageSelectionChanged += selected =>
+        {
+            ImageBar.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+            if (selected)
+            {
+                EraserButton.IsChecked = false;
+                LassoButton.IsChecked = false;
+            }
+        };
+        _noticeTimer.Tick += (_, _) =>
+        {
+            _noticeTimer.Stop();
+            Notice.Visibility = Visibility.Collapsed;
+        };
         Picker.ColorChanged += OnCustomColorPicked;
 
         // 还原上次的笔设置
@@ -113,6 +129,7 @@ public partial class MainWindow : Window
         }
 
         PreviewKeyDown += OnPreviewKeyDown;
+        Deactivated += (_, _) => Surface.FinishInput();
     }
 
     private static int ParseStress(string[] args)
@@ -313,6 +330,7 @@ public partial class MainWindow : Window
 
     private void SelectPenColor(Color color, int index)
     {
+        if (Surface.HasImageSelection) Surface.ClearSelection();
         Surface.PenColor = color;
         _library.ColorIndex = index;
         SettingsChanged();
@@ -323,6 +341,7 @@ public partial class MainWindow : Window
     private void Size_Checked(object sender, RoutedEventArgs e)
     {
         if (_initializing) return;
+        if (Surface.HasImageSelection) Surface.ClearSelection();
         int index = ReferenceEquals(sender, Size0) ? 0 : ReferenceEquals(sender, Size1) ? 1 : 2;
         Surface.PenSize = Sizes[index];
         _library.SizeIndex = index;
@@ -351,10 +370,43 @@ public partial class MainWindow : Window
 
     private void SyncTool()
     {
+        if (Surface.HasImageSelection && (EraserButton.IsChecked == true || LassoButton.IsChecked == true))
+            Surface.ClearSelection();
         Surface.Tool = EraserButton.IsChecked == true ? InkTool.Eraser
                      : LassoButton.IsChecked == true ? InkTool.Lasso
                      : InkTool.Pen;
     }
+
+    private void Paste_Click(object sender, RoutedEventArgs e) => PasteImage();
+
+    private void PasteImage()
+    {
+        BitmapSource? image;
+        try
+        {
+            image = ImageReader.ReadClipboard(Clipboard.GetDataObject());
+        }
+        catch (Exception ex) when (ImageReader.IsImageError(ex))
+        {
+            ShowNotice("暂时无法读取图片，请重新复制后再试");
+            return;
+        }
+        if (image == null) ShowNotice("请先截图或复制一张图片，再粘贴到白板");
+        else if (Surface.PasteImage(image)) Notice.Visibility = Visibility.Collapsed;
+    }
+
+    private void ShowNotice(string message)
+    {
+        NoticeText.Text = message;
+        Notice.Visibility = Visibility.Visible;
+        _noticeTimer.Stop();
+        _noticeTimer.Start();
+    }
+
+    private void ShrinkImage_Click(object sender, RoutedEventArgs e) => Surface.ResizeSelectedImage(0.8);
+    private void EnlargeImage_Click(object sender, RoutedEventArgs e) => Surface.ResizeSelectedImage(1.25);
+    private void DeleteImage_Click(object sender, RoutedEventArgs e) => Surface.DeleteSelection();
+    private void FinishImage_Click(object sender, RoutedEventArgs e) => Surface.ClearSelection();
 
     private void Undo_Click(object sender, RoutedEventArgs e) => Surface.Undo();
 
@@ -369,6 +421,7 @@ public partial class MainWindow : Window
     // 书写时所有悬浮控件淡出避让，停笔后恢复
     private void OnInkingChanged(bool inking)
     {
+        _store.Editing = inking;
         _undimTimer.Stop();
         if (inking) FadeChrome(0.18, 120);
         else _undimTimer.Start();
@@ -378,6 +431,7 @@ public partial class MainWindow : Window
     {
         var animation = new DoubleAnimation(to, TimeSpan.FromMilliseconds(milliseconds));
         Toolbar.BeginAnimation(OpacityProperty, animation);
+        ImageBar.BeginAnimation(OpacityProperty, animation);
         Pager.BeginAnimation(OpacityProperty, animation);
         FileBar.BeginAnimation(OpacityProperty, animation);
     }
@@ -418,7 +472,8 @@ public partial class MainWindow : Window
         bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
         bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
 
-        if (ctrl && e.Key == Key.Z && !shift) { Surface.Undo(); e.Handled = true; }
+        if (ctrl && e.Key == Key.V) { if (!e.IsRepeat) PasteImage(); e.Handled = true; }
+        else if (ctrl && e.Key == Key.Z && !shift) { Surface.Undo(); e.Handled = true; }
         else if (ctrl && (e.Key == Key.Y || (e.Key == Key.Z && shift))) { Surface.Redo(); e.Handled = true; }
         else if (ctrl && (e.Key == Key.D0 || e.Key == Key.NumPad0)) { Surface.ResetZoom(); e.Handled = true; }
         else if (ctrl && (e.Key == Key.OemPlus || e.Key == Key.Add)) { Surface.ZoomBy(1.25); e.Handled = true; }
